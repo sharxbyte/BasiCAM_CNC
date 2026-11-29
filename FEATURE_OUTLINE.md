@@ -1,7 +1,7 @@
 # BasiCAM CNC feature outline
 
-Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks) and roadmap v3
-(11 pre-release fixes), and the safety boundaries it keeps.
+Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks), roadmap v3
+(11 pre-release fixes) and roadmap v4 (12 machine-operation fixes), and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
@@ -16,7 +16,9 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 - One readiness gate decides every send to the controller (buttons, menu, pad, keyboard, console, preflight, programs); refusals always give the reason.
 - BasiCAM never turns the controller's hard or soft limits off: the console refuses `$21=0` and `$20=0`; `$5` (limit-pin inversion) changes only through the guided limit-switch test, which then proves every switch again.
 - At a limit, a move may stay there or move away; it may never move further into the limit (hard and soft).
-- KILL is on the main window (status bar), the jog pad and every window that moves the machine, and is never hidden.
+- One KILL per window that can move the machine, large and red at its bottom right, never hidden; those windows are non-modal and Ctrl+Shift+K works from every window.
+- Each axis's two ends come from homing ($23 / $27 / $130-$132 and the home position); a move is refused only toward the end it would reach, and only moves away are allowed while a limit switch reads pressed.
+- The manual cut tab checks every typed move live with the motion guard and sends one simultaneous G1 move; it cannot override limits or keep-outs.
 
 ## Modules
 
@@ -41,6 +43,7 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 | Machine-type UI | `ui_visibility.py` | Which commands, panels and operation types show for the loaded machine |
 | Connection | `grbl_handshake.py`, `ports_dialog.py`, `limit_test.py` | Boot-banner handshake with retries and diagnostics, firmware detection (GRBL / grblHAL / FluidNC), Auto baud, Test connection, ports window, limit diagnostics and the guided limit-switch test |
 | Readiness | `machine_readiness.py` | The single gate and the Ready checklist (connect, identify, alarm, verify, preflight, ready) |
+| Machine screen | `kill_button.py`, `manual_cut.py` | The one KILL per machine window; Machine mode's Manual cut tab (tool / material feeds with overrides, live guard check, relative DRO) |
 | Manual controller | `jog_pad.py` | Jog pad: X/Y cross with diagonals, Z column, per-axis steps with Custom, Link X/Y, feeds, hold to move, rotary rows, KILL |
 | Kinematics | `kinematics.py` | Forward / inverse kinematics for 3-axis, 4th axis, table-table, head-table, lathe, live tooling, U/V taper; 3+2 frames |
 | Motion guard | `motion_guard.py` | Tool-envelope checks for moves and programs (HARD / KEEPOUT / COLLISION / SOFT), multi-axis joint moves, tool changes |

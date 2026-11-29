@@ -111,6 +111,30 @@ def set_released(limit: SoftLimit, side: str, released: bool, gate_allows: bool)
         limit.released_max = bool(released)
 
 
+def ends_from_homing(home_mpos: dict, settings: dict, travel_mm, axes: str = "XYZ") -> dict[str, tuple[float, float, str]]:
+    """Both ends of each axis from a finished homing cycle (v4 Block 2).
+
+    ``home_mpos``: machine position of each axis right after homing; ``settings``: the controller's
+    $$ values ($23 homing direction mask: a set bit homes that axis to its negative end; $27 pull-off;
+    $130-$132 max travel). Works whatever origin the firmware sets at home (GRBL: 0 at the positive
+    end; grblHAL / FluidNC may set it at the switch). Returns {axis: (min end, max end, "min"|"max")}."""
+    mask = int(settings.get(23, 0) or 0)
+    pulloff = float(settings.get(27, 1.0) or 0.0)
+    out: dict[str, tuple[float, float, str]] = {}
+    for index, axis in enumerate(axes):
+        if axis not in home_mpos or index > 2:
+            continue
+        travel = float(settings.get(130 + index, 0.0) or 0.0) or float(travel_mm[index])
+        home = float(home_mpos[axis])
+        if mask & (1 << index):  # homed to the negative (min) end: the switch is pull-off below home
+            lo = home - pulloff
+            out[axis] = (lo, lo + travel, "min")
+        else:
+            hi = home + pulloff
+            out[axis] = (hi - travel, hi, "max")
+    return out
+
+
 def tool_stick_out(tool) -> float:
     if tool is None:
         return 0.0
@@ -190,6 +214,13 @@ class MachineProfile:
     auto_connect: bool = False
     boot_wait_s: float = 3.0  # v3 Block 7: how long to wait for the controller's start-up message
     has_homing_switches: bool = True  # v3 Block 8: without switches the owner sets the position by hand
+    jog_flip_x: bool = False  # v4 Block 4: swap the X jog arrows (pad and keyboard) on this machine
+    jog_flip_y: bool = False
+    # v4 Block 6: spindle control. spindle_controlled: the controller switches the spindle (M3 / M5);
+    # otherwise it is started by hand and BasiCAM asks before cutting
+    spindle_controlled: bool = True
+    spindle_reverse: bool = False  # M4 allowed
+    spindle_spinup_s: float = 2.0  # dwell after M3 before cutting
 
     def rotary_device(self) -> RotaryDevice | None:
         if not self.rotary_devices:
@@ -232,6 +263,24 @@ class MachineProfile:
         lo = limit.hard_min if limit.hard_min is not None else default[0]
         hi = limit.hard_max if limit.hard_max is not None else default[1]
         return (min(lo, hi), max(lo, hi))
+
+    def apply_measured_ends(self, ends: dict) -> list[str]:
+        """Store the ends found by homing as the hard limits; returns log lines (v4 Block 2)."""
+        lines: list[str] = []
+        directions = set()
+        for axis, (lo, hi, side) in ends.items():
+            limit = self.soft_limits.setdefault(axis, SoftLimit())
+            limit.hard_min, limit.hard_max = float(lo), float(hi)
+            if axis in "XY":
+                directions.add(side)
+            lines.append(f"{axis} ends: {lo:.3f} to {hi:.3f} (homes to its {side} end)")
+        if len(directions) == 1:
+            side = directions.pop()
+            if side != self.homing_direction:
+                lines.append(f"Homing direction corrected from '{self.homing_direction}' to '{side}' "
+                             "to match the controller ($23).")
+                self.homing_direction = side
+        return lines
 
     def soft_bounds(self, axis: str) -> tuple[float | None, float | None]:
         lo, hi = self.hard_bounds(axis)
@@ -473,6 +522,24 @@ class MachinesTab(QWidget):
         self.homing_switches = QCheckBox("Homing switches fitted")
         self.homing_switches.setToolTip("Untick for a machine without homing switches: you then tell BasiCAM where the tool is.")
         form.addRow("", self.homing_switches)
+        flips = QHBoxLayout()
+        self.flip_x = QCheckBox("Flip X arrows")
+        self.flip_y = QCheckBox("Flip Y arrows")
+        for box, axis in ((self.flip_x, "X"), (self.flip_y, "Y")):
+            box.setToolTip(f"Swap the {axis} jog arrows (pad and keyboard) when {axis}+ moves the other way on this machine.")
+            flips.addWidget(box)
+        flips.addStretch(1)
+        form.addRow("Jog arrows", flips)
+        self.spindle_controlled = QCheckBox("Controller switches the spindle (M3 / M5)")
+        self.spindle_controlled.setToolTip("Untick for a spindle or router you switch on by hand; BasiCAM then asks before each cut.")
+        form.addRow("", self.spindle_controlled)
+        self.spindle_reverse = QCheckBox("Spindle may run in reverse (M4)")
+        form.addRow("", self.spindle_reverse)
+        self.spindle_spinup = QDoubleSpinBox()
+        self.spindle_spinup.setRange(0.0, 30.0)
+        self.spindle_spinup.setSuffix(" s")
+        self.spindle_spinup.setToolTip("Wait this long after switching the spindle on before cutting.")
+        form.addRow("Spin-up time", self.spindle_spinup)
         self.probe = QCheckBox("Probe present")
         form.addRow("", self.probe)
         self.tool_change = QComboBox()
@@ -702,6 +769,11 @@ class MachinesTab(QWidget):
         self.rpm_max.setValue(int(m.spindle_max_rpm))
         self.homing.setCurrentText(m.homing_direction)
         self.homing_switches.setChecked(bool(getattr(m, "has_homing_switches", True)))
+        self.flip_x.setChecked(bool(getattr(m, "jog_flip_x", False)))
+        self.flip_y.setChecked(bool(getattr(m, "jog_flip_y", False)))
+        self.spindle_controlled.setChecked(bool(getattr(m, "spindle_controlled", True)))
+        self.spindle_reverse.setChecked(bool(getattr(m, "spindle_reverse", False)))
+        self.spindle_spinup.setValue(float(getattr(m, "spindle_spinup_s", 2.0)))
         self.probe.setChecked(m.probe_present)
         self.tool_change.setCurrentText(m.tool_change_mode)
         self.notes.setPlainText(m.notes)
@@ -786,6 +858,11 @@ class MachinesTab(QWidget):
         m.spindle_max_rpm = self.rpm_max.value()
         m.homing_direction = self.homing.currentText()
         m.has_homing_switches = self.homing_switches.isChecked()
+        m.jog_flip_x = self.flip_x.isChecked()
+        m.jog_flip_y = self.flip_y.isChecked()
+        m.spindle_controlled = self.spindle_controlled.isChecked()
+        m.spindle_reverse = self.spindle_reverse.isChecked()
+        m.spindle_spinup_s = self.spindle_spinup.value()
         m.probe_present = self.probe.isChecked()
         m.tool_change_mode = self.tool_change.currentText()
         m.notes = self.notes.toPlainText()
@@ -902,16 +979,17 @@ class SoftLimitWizard(QDialog):
         layout.addWidget(grid_box)
         if pad is not None:
             layout.addWidget(pad)
-        elif kill is not None:
-            kill_button = QPushButton("KILL")
-            kill_button.setToolTip("Feed hold, soft reset, spindle and beam off.")
-            kill_button.setAutoDefault(False)
-            kill_button.clicked.connect(kill)
-            layout.addWidget(kill_button)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.kill_button = None
+        if kill is not None:  # v4 Block 3: this window's one KILL, bottom right
+            from basicam.kill_button import KillButton, add_bottom_right
+
+            self.kill_button = KillButton(kill, host=self)
+            add_bottom_right(layout, self.kill_button, buttons)
+        else:
+            layout.addWidget(buttons)
 
     def record(self, axis: str, side: str, value: float | None = None) -> None:
         if value is None:
@@ -944,12 +1022,15 @@ class SoftLimitWizard(QDialog):
 
 
 class PreflightDialog(QDialog):
-    """Move each axis through its travel and tick it; motion stays disabled until every axis is ticked."""
+    """Check that each axis moves freely and the workspace is clear; motion stays disabled until all are ticked."""
 
     def __init__(self, machine: MachineProfile | None, axes: str = "XYZ", parent=None, pad=None,
-                 actions: dict | None = None) -> None:
-        """``pad``: the host's jog pad (preflight jogs); ``actions``: home / unlock / hold / kill callables.
-        With a pad, an axis's tick is offered once it has moved both ways during this preflight."""
+                 actions: dict | None = None, kill=None, flips: dict | None = None, on_flip=None,
+                 spindle_test=None, spindle_kind: str = "") -> None:
+        """``pad``: the host's jog pad (preflight jogs); ``actions``: home / unlock / hold callables;
+        ``kill``: the kill sequence, shown as this window's one KILL at its bottom right (v4 Block 3).
+        With a pad, the ticks are offered once the machine position is verified (homing proves the axes
+        move; v4 Block 1), see ``update_status(verified=...)``."""
         super().__init__(parent)
         self.setWindowTitle("Preflight check")
         self.setObjectName("preflightWindow")
@@ -959,8 +1040,8 @@ class PreflightDialog(QDialog):
         self.moved: dict[str, set[int]] = {a: set() for a in axes}
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Before motion is enabled, move each axis through its full travel with the arrows below and "
-            "confirm it moves freely. Tick each axis when done. Until then only these preflight jogs work."
+            "Jog each axis a short way to check that it moves freely, and look at the machine to make sure "
+            "the workspace is clear. Tick each item when done; until then only the jogs in this window work."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -969,35 +1050,68 @@ class PreflightDialog(QDialog):
         self.position_labels: dict[str, QLabel] = {}
         self.pin_labels: dict[str, QLabel] = {}
         for row, axis in enumerate(axes):
-            box = QCheckBox(f"{axis} axis moved through its travel")
+            box = QCheckBox(f"{axis} moves freely")
             box.toggled.connect(self._update)
             if pad is not None:
                 box.setEnabled(False)
-                box.setToolTip("Move this axis both ways first.")
+                box.setToolTip("Home the machine (or verify its position) first.")
             self.position_labels[axis] = QLabel("-")
             self.pin_labels[axis] = QLabel("")
             grid.addWidget(box, row, 0)
             grid.addWidget(self.position_labels[axis], row, 1)
             grid.addWidget(self.pin_labels[axis], row, 2)
             self.boxes[axis] = box
+        workspace = QCheckBox("Workspace is clear")
+        workspace.toggled.connect(self._update)
+        if pad is not None:
+            workspace.setEnabled(False)
+        grid.addWidget(workspace, len(axes), 0)
+        self.boxes["workspace"] = workspace
+        # v4 Block 6: spindle test ("spindle": the controller switches it; "manual": by hand; "laser")
+        self.spindle_kind = spindle_kind
+        self._spindle_tested = spindle_kind == "manual"
+        self.spindle_test_button = None
+        if spindle_kind:
+            text = {"laser": "Laser test fire done", "manual": "Spindle runs and stops (switched by hand)"}.get(
+                spindle_kind, "Spindle runs and stops")
+            spindle_box = QCheckBox(text)
+            spindle_box.toggled.connect(self._update)
+            spindle_box.setEnabled(False)
+            grid.addWidget(spindle_box, len(axes) + 1, 0)
+            self.boxes["spindle"] = spindle_box
+            if spindle_test is not None and spindle_kind in ("spindle", "laser"):
+                label = "Laser test fire" if spindle_kind == "laser" else "Spindle test (3 s, low speed)"
+                self.spindle_test_button = QPushButton(label)
+                self.spindle_test_button.setAutoDefault(False)
+                self.spindle_test_button.clicked.connect(lambda *_: spindle_test())
+                grid.addWidget(self.spindle_test_button, len(axes) + 1, 1, 1, 2)
         layout.addLayout(grid)
         self.action_buttons: dict[str, QPushButton] = {}
         if actions:
             row = QHBoxLayout()
-            for key, text in (("home", "Home"), ("unlock", "Unlock ($X)"), ("hold", "Feed hold"), ("kill", "KILL")):
+            for key, text in (("home", "Home"), ("unlock", "Unlock ($X)"), ("hold", "Feed hold")):
                 if key not in actions:
                     continue
                 button = QPushButton(text)
                 button.setAutoDefault(False)
                 button.clicked.connect(lambda _c=False, f=actions[key]: f())
-                if key == "kill":
-                    row.addSpacing(16)  # set apart from the other buttons
-                    button.setToolTip("Feed hold, soft reset, spindle and beam off.")
                 row.addWidget(button)
                 self.action_buttons[key] = button
             layout.addLayout(row)
         if pad is not None:
             layout.addWidget(pad, 1)
+        self.flip_boxes: dict[str, QCheckBox] = {}
+        if on_flip is not None:  # v4 Block 4: check the directions here; saved on the machine
+            flip_row = QHBoxLayout()
+            flip_row.addWidget(QLabel("If an arrow moves the wrong way:"))
+            for axis in ("X", "Y"):
+                box = QCheckBox(f"Flip {axis} arrows")
+                box.setChecked(bool((flips or {}).get(axis, False)))
+                box.toggled.connect(lambda on, a=axis: on_flip(a, on))
+                flip_row.addWidget(box)
+                self.flip_boxes[axis] = box
+            flip_row.addStretch(1)
+            layout.addLayout(flip_row)
         self.soft_hint = QLabel("")
         self.soft_hint.setWordWrap(True)
         layout.addWidget(self.soft_hint)
@@ -1011,24 +1125,53 @@ class PreflightDialog(QDialog):
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self._accept)
         self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        self.kill_button = None
+        if kill is not None:
+            from basicam.kill_button import KillButton, add_bottom_right
+
+            self.kill_button = KillButton(kill, host=self)
+            add_bottom_right(layout, self.kill_button, self.buttons)
+        else:
+            layout.addWidget(self.buttons)
         self._update()
 
     def is_complete(self) -> bool:
         return all(box.isChecked() for box in self.boxes.values())
 
     def note_move(self, axis: str, sign: int) -> None:
-        """A preflight jog was sent; both directions offer the axis's tick."""
+        """A preflight jog was sent (recorded only; the ticks no longer wait for it)."""
         axis = axis.upper()
-        if axis not in self.moved:
-            return
-        self.moved[axis].add(1 if sign > 0 else -1)
-        if self.moved[axis] == {1, -1}:
-            self.boxes[axis].setEnabled(True)
-            self.boxes[axis].setToolTip("")
+        if axis in self.moved:
+            self.moved[axis].add(1 if sign > 0 else -1)
 
-    def update_status(self, positions: dict, pins: str = "", enabled: dict | None = None) -> None:
+    def set_verified(self, verified: bool) -> None:
+        """Ticks are offered once the position is verified; an alarm (unverified) clears them. The
+        spindle tick also waits for the spindle test (v4 Block 6)."""
+        for key, box in self.boxes.items():
+            if not verified and box.isChecked():
+                box.setChecked(False)
+            offered = bool(verified) and (key != "spindle" or self._spindle_tested)
+            box.setEnabled(offered)
+            box.setToolTip("" if offered else ("Run the spindle test first." if verified and key == "spindle"
+                                               else "Home the machine (or verify its position) first."))
+        if self.spindle_test_button is not None:
+            self.spindle_test_button.setEnabled(bool(verified))
+
+    def spindle_test_done(self) -> None:
+        """The spindle test ran (spindle started and stopped, or the laser test-fired)."""
+        self._spindle_tested = True
+        box = self.boxes.get("spindle")
+        if box is not None:
+            box.setEnabled(True)
+            box.setToolTip("")
+
+    def update_status(self, positions: dict, pins: str = "", enabled: dict | None = None,
+                      verified: bool | None = None, connected: bool | None = None) -> None:
         """Live machine position and limit inputs per axis; which action buttons may be pressed."""
+        if connected is not None and self.kill_button is not None:
+            self.kill_button.setEnabled(bool(connected))
+        if verified is not None and self.pad is not None:
+            self.set_verified(verified)
         for axis, label in self.position_labels.items():
             value = positions.get(axis)
             label.setText("-" if value is None else f"{value:.3f}")

@@ -33,6 +33,14 @@ PANEL_RULES: dict[str, object] = {"Tool table": "changer"}
 WIDGET_RULES: dict[str, object] = {
     "wrap_rotary": "rotary",
     "spindle_start_button": "spindle",
+    # v4 Block 6: spindle controls for spindle machines; the gated test fire for lasers
+    "spindle_rpm": "spindle",
+    "spindle_direction": "spindle",
+    "spindle_override_down": "spindle",
+    "spindle_override_reset": "spindle",
+    "spindle_override_up": "spindle",
+    "spindle_state_label": "spindle",
+    "laser_test_button": "laser",
 }
 # Never hidden, whatever the machine (KILL, feed hold, spindle / beam stop).
 NEVER_HIDDEN = ("kill_button", "hold_button", "spindle_stop_button")

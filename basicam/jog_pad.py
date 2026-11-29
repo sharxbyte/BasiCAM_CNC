@@ -4,7 +4,7 @@ X / Y arrows in a cross (diagonals move X and Y together), Z arrows in a column 
 increment selector per axis with the usual steps plus Custom..., a Link X/Y toggle, XY and Z feeds,
 an optional hold-to-move mode, rows for rotary / extra axes, and a KILL button set apart from the
 arrows. The pad never talks to the controller itself: every button calls the host's guarded jog
-(``jog(moves, feed) -> bool``), ``kill()``, ``go_to_zero()`` and, for hold-to-move,
+(``jog(moves, feed) -> bool``), ``go_to_zero()`` and, for hold-to-move,
 ``jog_hold(axis, sign, feed) -> bool`` / ``jog_cancel()``.
 """
 
@@ -32,6 +32,29 @@ STEPS_DEG = (0.1, 1.0, 5.0, 15.0, 45.0, 90.0)
 CUSTOM = "Custom..."
 MM_PER_IN = 25.4
 ROTARY_LETTERS = "ABC"
+# v4 Block 5: conservative jog feeds; the host also caps them at half the controller's max rate
+DEFAULT_FEED_XY_MM_MIN = 500.0
+DEFAULT_FEED_Z_MM_MIN = 200.0
+PAD_BUTTON_MIN_PX = 56
+
+
+def capped_feeds(controller: dict | None, profile_max=None) -> tuple[float, float]:
+    """Default jog feeds (mm/min): 500 XY / 200 Z, never more than half the controller's max rate
+    ($110-$112, where reported) and never more than the machine profile's max feeds (v4 Block 5)."""
+    controller = controller or {}
+    xy = [DEFAULT_FEED_XY_MM_MIN] + [0.5 * float(controller[k]) for k in (110, 111) if controller.get(k)]
+    z = [DEFAULT_FEED_Z_MM_MIN] + ([0.5 * float(controller[112])] if controller.get(112) else [])
+    if profile_max:
+        xy += [float(v) for v in profile_max[:2] if v]
+        z += [float(profile_max[2])] if len(profile_max) > 2 and profile_max[2] else []
+    return max(1.0, min(xy)), max(1.0, min(z))
+
+
+def pad_button_size(metrics) -> int:
+    """Side of a square pad button: two text lines ("▼" over "Y+", "X/Y" over "⌂") always fit."""
+    lines = 2 * metrics.lineSpacing() + 16
+    widest = max(metrics.horizontalAdvance(text) for text in ("X/Y", "Z−", "Y+", "A+", "▼")) + 20
+    return max(PAD_BUTTON_MIN_PX, lines, widest)
 
 
 def _fmt(value: float) -> str:
@@ -126,17 +149,19 @@ class AxisIncrement(QComboBox):
 class JogPad(QWidget):
     settingsChanged = Signal()
 
-    def __init__(self, jog=None, kill=None, go_to_zero=None, jog_hold=None, jog_cancel=None, parse=None,
-                 inches: bool = False, parent=None) -> None:
+    def __init__(self, jog=None, go_to_zero=None, jog_hold=None, jog_cancel=None, parse=None,
+                 inches: bool = False, parent=None, z_home=None) -> None:
         super().__init__(parent)
         self.jog_callback = jog
-        self.kill_callback = kill
         self.zero_callback = go_to_zero
+        self.z_home_callback = z_home
         self.hold_callback = jog_hold
         self.cancel_callback = jog_cancel
         self.parse = parse
         self.inches = inches
         self.flip = {"X": False, "Y": False}
+        self.legacy_flip: dict[str, bool] = {}
+        self.feeds_saved = False  # True once a saved pad state set the feeds (defaults are not applied then)
         self.buttons: dict[str, QPushButton] = {}
         self.increments: dict[str, AxisIncrement] = {}
         self.extra_axes: list[str] = []
@@ -144,20 +169,20 @@ class JogPad(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
 
+        self.button_size = pad_button_size(self.fontMetrics())
         pad = QGridLayout()
-        pad.setSpacing(4)
+        pad.setSpacing(6)
+        # v4 Block 4: seen from above with Y0 at the back, Y+ moves the table toward the operator, so
+        # the Y+ arrow is at the bottom. The diagonals follow (bottom right = X+ Y+).
         arrows = {  # key: (row, col, moves, text)
-            "X-Y+": (0, 0, {"X": -1, "Y": 1}, "↖"), "Y+": (0, 1, {"Y": 1}, "▲\nY+"), "X+Y+": (0, 2, {"X": 1, "Y": 1}, "↗"),
-            "X-": (1, 0, {"X": -1}, "◀ X−"), "X+": (1, 2, {"X": 1}, "X+ ▶"),
-            "X-Y-": (2, 0, {"X": -1, "Y": -1}, "↙"), "Y-": (2, 1, {"Y": -1}, "Y−\n▼"), "X+Y-": (2, 2, {"X": 1, "Y": -1}, "↘"),
-            "Z+": (0, 4, {"Z": 1}, "▲\nZ+"), "Z-": (2, 4, {"Z": -1}, "Z−\n▼"),
+            "X-Y-": (0, 0, {"X": -1, "Y": -1}, "↖"), "Y-": (0, 1, {"Y": -1}, "▲\nY−"), "X+Y-": (0, 2, {"X": 1, "Y": -1}, "↗"),
+            "X-": (1, 0, {"X": -1}, "◀\nX−"), "X+": (1, 2, {"X": 1}, "▶\nX+"),
+            "X-Y+": (2, 0, {"X": -1, "Y": 1}, "↙"), "Y+": (2, 1, {"Y": 1}, "▼\nY+"), "X+Y+": (2, 2, {"X": 1, "Y": 1}, "↘"),
+            "Z+": (0, 4, {"Z": 1}, "▲\nZ+"), "Z-": (2, 4, {"Z": -1}, "▼\nZ−"),
         }
         self.arrow_moves: dict[str, dict[str, int]] = {}
         for key, (row, col, moves, text) in arrows.items():
-            button = QPushButton(text)
-            button.setMinimumSize(52, 44)
-            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            button.setAutoDefault(False)
+            button = self._square_button(text)
             button.setToolTip("Jog " + " and ".join(f"{a}{'+' if s > 0 else '−'}" for a, s in moves.items()))
             button.pressed.connect(lambda k=key: self._pressed(k))
             button.released.connect(lambda k=key: self._released(k))
@@ -165,35 +190,38 @@ class JogPad(QWidget):
             pad.addWidget(button, row, col)
             self.buttons[key] = button
             self.arrow_moves[key] = moves
-        self.zero_button = QPushButton("XY 0")
-        self.zero_button.setMinimumSize(52, 44)
-        self.zero_button.setAutoDefault(False)
-        self.zero_button.setToolTip("Go to work zero in X and Y at a safe height (asks first).")
+        self.zero_button = self._square_button("X/Y\n⌂")
+        self.zero_button.setObjectName("xyHomeButton")
+        self.zero_button.setToolTip("Raise Z to a safe height, then go to work X0 Y0 (asks first).")
         self.zero_button.clicked.connect(lambda: self.zero_callback() if self.zero_callback else None)
         pad.addWidget(self.zero_button, 1, 1)
-        spacer = QLabel("")
-        spacer.setFixedWidth(10)
-        pad.addWidget(spacer, 0, 3)
-        self.z_label = QLabel("Z")
-        self.z_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pad.addWidget(self.z_label, 1, 4)
-        root.addLayout(pad, 1)
+        self.z_home_button = self._square_button("Z\n⌂")
+        self.z_home_button.setObjectName("zHomeButton")
+        self.z_home_button.setToolTip("Raise Z to the top of its travel (never down to work Z0).")
+        self.z_home_button.clicked.connect(lambda: self.z_home_callback() if self.z_home_callback else None)
+        pad.addWidget(self.z_home_button, 1, 4)
+        pad.setColumnMinimumWidth(3, 12)  # gap between the X/Y cross and the Z column
+        pad_row = QHBoxLayout()
+        pad_row.addLayout(pad)
+        pad_row.addStretch(1)  # the pad keeps its shape when the panel is wider
+        root.addLayout(pad_row)
 
         self.extra_box = QGridLayout()
+        self.extra_box.setSpacing(6)
         root.addLayout(self.extra_box)
 
-        steps = QGridLayout()
-        for row, axis in enumerate("XYZ"):
-            steps.addWidget(QLabel(f"{axis} step"), row, 0)
+        steps = QHBoxLayout()  # v4 Block 4: X, Y and Z steps side by side
+        for axis in "XYZ":
+            steps.addWidget(QLabel(axis))
             combo = AxisIncrement(axis, inches=inches, parse=parse)
             combo.changedMm.connect(lambda _v, a=axis: self._increment_changed(a))
-            steps.addWidget(combo, row, 1)
+            steps.addWidget(combo, 1)
             self.increments[axis] = combo
         self.link_xy = QCheckBox("Link X/Y")
         self.link_xy.setChecked(True)
         self.link_xy.setToolTip("Keep the X and Y steps equal.")
         self.link_xy.toggled.connect(lambda on: self._increment_changed("X") if on else self.settingsChanged.emit())
-        steps.addWidget(self.link_xy, 0, 2, 2, 1)
+        steps.addWidget(self.link_xy)
         root.addLayout(steps)
 
         feeds = QHBoxLayout()
@@ -201,12 +229,12 @@ class JogPad(QWidget):
         self.feed_xy = QDoubleSpinBox()
         self.feed_xy.setRange(1.0, 100000.0)
         self.feed_xy.setDecimals(1)
-        self.feed_xy.setValue(1000.0)
+        self.feed_xy.setValue(DEFAULT_FEED_XY_MM_MIN / (MM_PER_IN if inches else 1.0))
         self.feed_xy.setSuffix(f" {unit}")
         self.feed_z = QDoubleSpinBox()
         self.feed_z.setRange(1.0, 100000.0)
         self.feed_z.setDecimals(1)
-        self.feed_z.setValue(300.0)
+        self.feed_z.setValue(DEFAULT_FEED_Z_MM_MIN / (MM_PER_IN if inches else 1.0))
         self.feed_z.setSuffix(f" {unit}")
         feeds.addWidget(QLabel("XY feed"))
         feeds.addWidget(self.feed_xy, 1)
@@ -221,15 +249,7 @@ class JogPad(QWidget):
         self.hold_mode.setToolTip("Hold an arrow to move, release to stop (uses the controller's jog cancel).")
         self.hold_mode.toggled.connect(lambda *_: self.settingsChanged.emit())
         options.addWidget(self.hold_mode)
-        self.flip_x = QCheckBox("Flip X arrows")
-        self.flip_x.setToolTip("Swap the X arrows when + X moves the other way on this machine.")
-        self.flip_x.toggled.connect(lambda on: self._set_flip("X", on))
-        options.addWidget(self.flip_x)
-        self.flip_y = QCheckBox("Flip Y arrows")
-        self.flip_y.setToolTip("Swap the Y arrows when + Y moves the other way on this machine.")
-        self.flip_y.toggled.connect(lambda on: self._set_flip("Y", on))
-        options.addWidget(self.flip_y)
-        options.addStretch(1)
+        options.addStretch(1)  # flip arrows live in the preflight window and the machine settings (v4 Block 4)
         root.addLayout(options)
 
         bottom = QHBoxLayout()
@@ -237,16 +257,7 @@ class JogPad(QWidget):
         self.readout.setObjectName("mutedText")
         self.readout.setWordWrap(True)
         bottom.addWidget(self.readout, 1)
-        bottom.addSpacing(16)  # KILL is kept apart from the arrows
-        self.kill_button = QPushButton("KILL")
-        self.kill_button.setObjectName("padKillButton")
-        self.kill_button.setMinimumSize(110, 48)
-        self.kill_button.setAutoDefault(False)
-        self.kill_button.setToolTip("Feed hold, soft reset, spindle and beam off.")
-        self.kill_button.setStyleSheet("QPushButton#padKillButton { font-weight: 800; font-size: 15px; }")
-        self.kill_button.clicked.connect(lambda: self.kill_callback() if self.kill_callback else None)
-        bottom.addWidget(self.kill_button)
-        root.addLayout(bottom)
+        root.addLayout(bottom)  # v4 Block 3: no KILL on the pad; its window has the one KILL
         self.reason = QLabel("")
         self.reason.setObjectName("warningLabel")
         self.reason.setWordWrap(True)
@@ -268,9 +279,15 @@ class JogPad(QWidget):
         self._update_readout()
         self.settingsChanged.emit()
 
-    def _set_flip(self, axis: str, on: bool) -> None:
-        self.flip[axis] = bool(on)
-        self.settingsChanged.emit()
+    def _square_button(self, text: str) -> QPushButton:
+        button = QPushButton(text)
+        button.setFixedSize(self.button_size, self.button_size)
+        button.setAutoDefault(False)
+        return button
+
+    def set_flip(self, axis: str, on: bool) -> None:
+        """Swap an axis's arrows (saved on the machine profile by the host, v4 Block 4)."""
+        self.flip[axis.upper()] = bool(on)
 
     def feed_for(self, moves: dict[str, int]) -> float:
         scale = MM_PER_IN if self.inches else 1.0
@@ -286,6 +303,18 @@ class JogPad(QWidget):
         if z_max:
             self.feed_z.setMaximum(max(1.0, float(z_max) / scale))
 
+    def apply_default_feeds(self, xy_mm_min: float, z_mm_min: float) -> None:
+        """New machine (no saved pad feeds): use the capped defaults."""
+        if self.feeds_saved:
+            return
+        scale = MM_PER_IN if self.inches else 1.0
+        self.blockSignals(True)
+        try:
+            self.feed_xy.setValue(xy_mm_min / scale)
+            self.feed_z.setValue(z_mm_min / scale)
+        finally:
+            self.blockSignals(False)
+
     def state(self) -> dict:
         """Per-machine pad settings (saved on the machine profile)."""
         return {
@@ -294,7 +323,6 @@ class JogPad(QWidget):
             "feed_xy": self.feed_xy.value() * (MM_PER_IN if self.inches else 1.0),
             "feed_z": self.feed_z.value() * (MM_PER_IN if self.inches else 1.0),
             "link_xy": self.link_xy.isChecked(),
-            "flip": dict(self.flip),
             "hold": self.hold_mode.isChecked(),
         }
 
@@ -315,11 +343,12 @@ class JogPad(QWidget):
                 self.feed_xy.setValue(float(state["feed_xy"]) / scale)
             if state.get("feed_z"):
                 self.feed_z.setValue(float(state["feed_z"]) / scale)
+            self.feeds_saved = bool(state.get("feed_xy") or state.get("feed_z"))
             self.link_xy.setChecked(bool(state.get("link_xy", True)))
             self.hold_mode.setChecked(bool(state.get("hold", False)))
-            flip = state.get("flip") or {}
-            self.flip_x.setChecked(bool(flip.get("X", False)))
-            self.flip_y.setChecked(bool(flip.get("Y", False)))
+            # flips moved to the machine profile (v4 Block 4); an old saved pad state still carries
+            # them, and the host migrates them once
+            self.legacy_flip = {a: bool(v) for a, v in (state.get("flip") or {}).items()}
         finally:
             self.blockSignals(False)
         self._update_readout()
@@ -340,9 +369,8 @@ class JogPad(QWidget):
             self.increments.pop(axis)
         self.extra_axes = axes
         for row, axis in enumerate(axes):
-            minus, plus = QPushButton(f"{axis}−"), QPushButton(f"{axis}+")
+            minus, plus = self._square_button(f"◀\n{axis}−"), self._square_button(f"▶\n{axis}+")
             for key, button, sign in ((f"{axis}-", minus, -1), (f"{axis}+", plus, 1)):
-                button.setAutoDefault(False)
                 button.pressed.connect(lambda k=key: self._pressed(k))
                 button.released.connect(lambda k=key: self._released(k))
                 button.clicked.connect(lambda _c=False, k=key: self._clicked(k))
@@ -364,7 +392,7 @@ class JogPad(QWidget):
             button.setEnabled(ok)
             button.setToolTip("" if ok or not reason else reason)
         self.zero_button.setEnabled(allowed)
-        self.kill_button.setEnabled(bool(connected))  # KILL works whenever a port is open
+        self.z_home_button.setEnabled(allowed and "Z" in axes)
         self.reason.setText("" if allowed else reason)
         self.reason.setVisible(bool(reason) and not allowed)
 

@@ -119,6 +119,69 @@ JUSTIFIED = {
     ("duplicate-text", "QPushButton[mm] in QFrame"),
     ("duplicate-text", "QPushButton[in] in QFrame"),
 }
+# v4 Block 10: same label on one screen, different jobs (reviewed): the view toolbar's Grid shows the
+# grid; the sketch Snap group's Grid snaps to it. Display / Import units each show the current unit.
+SCREEN_JUSTIFIED = {"grid", "mm", "in"}
+
+
+def _norm_label(text: str) -> str:
+    """'Home ($H)' and 'Home', 'Limit-switch test...' and 'Limit-switch test' do the same job."""
+    import re
+
+    text = re.sub(r"\(.*?\)", "", text.replace("&", ""))
+    return text.replace("…", "").replace("...", "").strip().rstrip(":").casefold()
+
+
+def _tab_path(widget, window) -> dict[int, int]:
+    from PySide6.QtWidgets import QStackedWidget, QTabWidget
+
+    path: dict[int, int] = {}
+    w = widget
+    while w is not None and w is not window:
+        parent = w.parentWidget()
+        if isinstance(parent, QStackedWidget) and isinstance(parent.parentWidget(), QTabWidget):
+            path[id(parent.parentWidget())] = parent.parentWidget().indexOf(w)
+        w = parent
+    return path
+
+
+def _shown(widget, window) -> bool:
+    """Visible on its screen (hidden tab pages count as their own screen, hidden tabs never)."""
+    from PySide6.QtWidgets import QStackedWidget, QTabWidget
+
+    w = widget
+    while w is not None and w is not window:
+        parent = w.parentWidget()
+        page = isinstance(parent, QStackedWidget) and isinstance(parent.parentWidget(), QTabWidget)
+        if page:
+            if not parent.parentWidget().isTabVisible(parent.parentWidget().indexOf(w)):
+                return False
+        elif w.isHidden():
+            return False
+        w = parent
+    return True
+
+
+def screen_duplicates(window) -> list[tuple[str, str]]:
+    """v4 Block 10: two visible controls on one screen that do the same job (same label once
+    brackets and dots are ignored) and can be on screen together. A menu item plus one button is
+    the convention and is not counted; keyboard shortcuts are not controls."""
+    from PySide6.QtWidgets import QCheckBox, QToolButton
+
+    items = []
+    for cls in (QPushButton, QToolButton, QCheckBox):
+        for widget in window.findChildren(cls):
+            if widget.window() is not window or not widget.text().strip() or not _shown(widget, window):
+                continue
+            label = _norm_label(widget.text())
+            if label and label not in SCREEN_JUSTIFIED:
+                items.append((label, widget, _tab_path(widget, window)))
+    found = []
+    for i, (label, widget, path) in enumerate(items):
+        for label2, widget2, path2 in items[i + 1:]:
+            if label == label2 and all(path2[k] == v for k, v in path.items() if k in path2):
+                found.append(("duplicate-control", f"'{label}': {describe(widget)} and {describe(widget2)}"))
+    return found
 
 
 def static_checks(window) -> list[tuple[str, str]]:
@@ -278,11 +341,20 @@ def run(fire: bool = False) -> list[tuple[str, str]]:
                     if kw is not None:
                         load_machine(window, **kw)
                     found = static_checks(window)
+                    for mode in ("design", "machine"):  # v4 Block 10: every screen in both modes
+                        window.set_ui_mode(mode)
+                        found += [(kind, f"[{mode} mode] {detail}") for kind, detail in screen_duplicates(window)]
+                    window.set_ui_mode("design")
+                    if kw is None:  # v4 Block 12: the light theme too
+                        window.theme_toggle.setChecked(True)
+                        found += [(kind, f"[light] {detail}") for kind, detail in static_checks(window)]
+                        window.theme_toggle.setChecked(False)
                     if fire:
                         found += fire_checks(window)
                     if kw is None:
                         for dialog in extra_windows(window):
-                            found += [(kind, f"[{dialog.windowTitle()}] {detail}") for kind, detail in static_checks(dialog)]
+                            found += [(kind, f"[{dialog.windowTitle()}] {detail}")
+                                      for kind, detail in static_checks(dialog) + screen_duplicates(dialog)]
                             if fire:
                                 found += [(kind, f"[{dialog.windowTitle()}] {detail}") for kind, detail in fire_checks(dialog)]
                             dialog.close()

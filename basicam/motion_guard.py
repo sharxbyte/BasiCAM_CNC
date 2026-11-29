@@ -150,18 +150,18 @@ def _limit_violations(machine: MachineProfile, tool, env: ToolEnvelope, point: V
                       start: Vec | None = None) -> list[Violation]:
     """Hard / soft limit violations of the envelope at ``point``.
 
-    v3 Block 8: with ``start`` (the move's start), an axis that already touches a limit at the start
-    may stay there or move away from it; it may never move further into the limit. Without this a
-    homed machine (sitting at its limits) refused every jog, including jogs away from the limits."""
+    v4 Block 2 (owner's rule): each axis has a limit switch at both ends. With ``start`` (the move's
+    start), the distance to each end decides: a move that reduces the distance to an end may not
+    reach or cross it; a move that keeps or increases the distance to an end is never refused for
+    that end (moving away from a switch, or along another axis, is always allowed)."""
     out: list[Violation] = []
     for index, axis in enumerate(AXES):
         low_extent, high_extent, lo, hi = _extents(machine, tool, env, point, index)
         what = "tool tip" if axis == "Z" else "axis"
         away_from_min = away_from_max = False
         if start is not None:
-            s_low, s_high, _lo, _hi = _extents(machine, tool, env, start, index)
-            away_from_min = s_low <= lo and point[index] >= start[index] - 1e-9
-            away_from_max = s_high >= hi and point[index] <= start[index] + 1e-9
+            away_from_min = point[index] >= start[index] - 1e-9  # distance to the min end not reduced
+            away_from_max = point[index] <= start[index] + 1e-9  # distance to the max end not reduced
         if low_extent <= lo and not away_from_min:
             out.append(Violation(ViolationKind.HARD, f"{axis} {what} reaches the {axis} min hard limit ({lo:.2f})", axis))
             continue
@@ -173,10 +173,8 @@ def _limit_violations(machine: MachineProfile, tool, env: ToolEnvelope, point: V
         margin_max = limit.margin_max if limit else 0.0
         released_min = bool(limit and limit.released_min and release_allowed)
         released_max = bool(limit and limit.released_max and release_allowed)
-        if start is not None:
-            s_low, s_high, _lo, _hi = _extents(machine, tool, env, start, index)
-            released_min = released_min or (s_low < lo + margin_min and point[index] >= start[index] - 1e-9)
-            released_max = released_max or (s_high > hi - margin_max and point[index] <= start[index] + 1e-9)
+        released_min = released_min or away_from_min  # soft limits follow the same distance rule
+        released_max = released_max or away_from_max
         if not released_min and low_extent < lo + margin_min:
             out.append(Violation(ViolationKind.SOFT, f"{axis} {what} crosses the {axis} min soft limit ({lo + margin_min:.2f})", axis))
         elif not released_max and high_extent > hi - margin_max:
@@ -513,21 +511,44 @@ class MotionGuard:
         modal = getattr(self.window, "grbl_modal_state", None) or GrblModalState()
         return GuardState(position=self.position(), modal=replace(modal), work_offsets={"G54": self.work_offset()})
 
+    def pin_locks(self, start: Vec, end: Vec) -> list[Violation]:
+        """v4 Block 2: while an axis's limit input reads pressed (Pn:), the locked direction is toward
+        the end the axis is nearer to; every move toward it is refused until the input clears."""
+        status = getattr(self.window, "grbl_status", None)
+        pins = str(getattr(status, "pins", "") or "").upper()
+        machine = self.machine()
+        out: list[Violation] = []
+        if not pins or machine is None:
+            return out
+        for index, axis in enumerate(AXES):
+            if axis not in pins:
+                continue
+            lo, hi = machine.hard_bounds(axis)
+            toward_min = start[index] - lo <= hi - start[index]
+            delta = end[index] - start[index]
+            if (toward_min and delta < -1e-9) or (not toward_min and delta > 1e-9):
+                side = "min" if toward_min else "max"
+                out.append(Violation(ViolationKind.HARD,
+                                     f"The {axis} limit switch is pressed (at the {axis} {side} end); "
+                                     f"move {axis} away from it first", axis))
+        return out
+
     # checks -----------------------------------------------------------
-    def check_jog(self, axis: str, distance: float) -> list[Violation]:
+    def check_jog(self, axis: str, distance: float, tool=None) -> list[Violation]:
         start = self.position()
         end = list(start)
         end[AXES.index(axis)] += float(distance)
-        return check_move(
-            self.machine(), self.tool(), start, tuple(end), replace(GrblModalState(), motion="G1"),
+        return self.pin_locks(start, tuple(end)) + check_move(
+            self.machine(), tool if tool is not None else self.tool(), start, tuple(end),
+            replace(GrblModalState(), motion="G1"),
             obstacles=self.obstacles(), release_allowed=self.release_allowed(),
         )
 
-    def check_axis_jog(self, axis: str, distance: float) -> list[Violation]:
+    def check_axis_jog(self, axis: str, distance: float, tool=None) -> list[Violation]:
         """X / Y / Z through check_jog; a rotary or extra axis through the multi-axis joint check."""
         axis = axis.upper()
         if axis in AXES:
-            return self.check_jog(axis, distance)
+            return self.check_jog(axis, distance, tool=tool)
         x, y, z = self.position()
         status = getattr(self.window, "grbl_status", None)
         joints = {"X": x, "Y": y, "Z": z}
@@ -540,16 +561,19 @@ class MotionGuard:
         return check_joint_move(self.machine(), self.tool(), joints, end, obstacles=self.obstacles(),
                                 release_allowed=self.release_allowed())
 
-    def check_jog_moves(self, moves: dict) -> list[Violation]:
-        """One jog moving several axes together (relative distances by axis name)."""
+    def check_jog_moves(self, moves: dict, tool=None) -> list[Violation]:
+        """One jog moving several axes together (relative distances by axis name). ``tool``: check with
+        this tool instead of the active one (the manual cut tab's choice)."""
         moves = {a.upper(): float(d) for a, d in moves.items()}
         if len(moves) == 1:
             axis, distance = next(iter(moves.items()))
-            return self.check_axis_jog(axis, distance)
+            return self.check_axis_jog(axis, distance, tool=tool)
         if all(a in AXES for a in moves):
             start = self.position()
             end = tuple(start[i] + moves.get(AXES[i], 0.0) for i in range(3))
-            return check_move(self.machine(), self.tool(), start, end, replace(GrblModalState(), motion="G1"),
+            return self.pin_locks(start, end) + check_move(self.machine(), tool if tool is not None else self.tool(),
+                                                           start, end,
+                                                           replace(GrblModalState(), motion="G1"),
                               obstacles=self.obstacles(), release_allowed=self.release_allowed())
         x, y, z = self.position()
         status = getattr(self.window, "grbl_status", None)

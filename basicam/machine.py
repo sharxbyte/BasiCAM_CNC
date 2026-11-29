@@ -150,7 +150,8 @@ class GrblController:
     def send_realtime(self, command: bytes) -> None:
         if not self.is_open:
             raise RuntimeError("The serial controller is not connected.")
-        if command not in {b"?", b"!", b"~", b"\x18", b"\x85"}:  # 0x85: jog cancel
+        # 0x85 jog cancel; 0x99 / 0x9A / 0x9B spindle override 100 % / +10 % / -10 % (v4 Block 6)
+        if command not in {b"?", b"!", b"~", b"\x18", b"\x85", b"\x99", b"\x9a", b"\x9b"}:
             raise ValueError("Unsupported GRBL real-time command.")
         self.port.write(command)
 

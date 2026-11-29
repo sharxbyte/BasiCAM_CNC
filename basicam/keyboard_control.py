@@ -38,7 +38,8 @@ STEPS_MM = {"medium": 1.0, "fine": 0.1, "large": 10.0}
 STEPS_IN = {"medium": 0.1, "fine": 0.01, "large": 1.0}
 
 DIRECT = {
-    "Left": ("X", -1), "Right": ("X", 1), "Up": ("Y", 1), "Down": ("Y", -1),
+    # v4 Block 4: like the jog pad seen from above (Y0 at the back), Down is Y+ (table toward you)
+    "Left": ("X", -1), "Right": ("X", 1), "Up": ("Y", -1), "Down": ("Y", 1),
     "PageUp": ("Z", 1), "PageDown": ("Z", -1),
     "[": ("A", -1), "]": ("A", 1),  # rotary axis (degrees): the machine's rotary letter is used
 }
@@ -50,6 +51,7 @@ class KeyboardMachineControl:
         self.cut_feed = cut_feed
         self.inches = inches
         self.spindle_on = False
+        self.flip: dict[str, bool] = {"X": False, "Y": False}  # the machine's flipped arrows (v4 Block 4)
         self.reset()
 
     def reset(self) -> None:
@@ -96,6 +98,8 @@ class KeyboardMachineControl:
         if self.state is KState.IDLE:
             if key in DIRECT:
                 axis, direction = DIRECT[key]
+                if self.flip.get(axis):
+                    direction = -direction
                 return KeyResult("send", self._request(axis, direction * self.step_mm(shift, ctrl, axis)), "Keyboard jog")
             if key.upper() in ("X", "Y", "Z"):
                 self.state, self.axis = KState.AXIS_CHOSEN, key.upper()

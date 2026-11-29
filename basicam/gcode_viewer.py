@@ -173,6 +173,16 @@ COLORS = {
     "header": "#c2df54",
     "number": "#7a8a8c",
 }
+THEME_KEYS = {"g": "code_g", "m": "code_m", "coord": "text", "feed": "code_feed", "tool": "code_tool",
+              "comment": "muted", "header": "accent", "number": "muted"}
+
+
+def apply_theme_colors() -> None:
+    """Follow the active light / dark palette (v4 Block 7); open editors pick it up on their next repaint."""
+    from basicam.theme import color
+
+    for key, token in THEME_KEYS.items():
+        COLORS[key] = color(token)
 
 
 class GCodeHighlighter(QSyntaxHighlighter):
@@ -251,13 +261,15 @@ class GCodeEditor(QPlainTextEdit):
 
     def paint_line_numbers(self, event) -> None:
         painter = QPainter(self.numbers)
-        painter.fillRect(event.rect(), QColor("#1c2426"))
+        from basicam.theme import color as theme_color
+
+        painter.fillRect(event.rect(), QColor(theme_color("gutter")))
         block = self.firstVisibleBlock()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         bottom = top + round(self.blockBoundingRect(block).height())
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
-                painter.setPen(QColor("#7a8a8c"))
+                painter.setPen(QColor(theme_color("muted")))
                 painter.drawText(0, top, self.numbers.width() - 4, self.fontMetrics().height(), Qt.AlignmentFlag.AlignRight, str(block.blockNumber() + 1))
             block = block.next()
             top = bottom
@@ -290,7 +302,11 @@ class GCodeEditor(QPlainTextEdit):
         b = doc.findBlock(cursor.selectionEnd()).blockNumber() + 1
         return (min(a, b), max(a, b))
 
-    def mark_lines(self, start: int, end: int, color: str = "#2a3a20") -> None:
+    def mark_lines(self, start: int, end: int, color: str = "") -> None:
+        if not color:
+            from basicam.theme import color as theme_color
+
+            color = theme_color("code_mark")
         selections = []
         for number in range(start, end + 1):
             block = self.document().findBlockByNumber(number - 1)

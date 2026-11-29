@@ -28,7 +28,7 @@ Machine: ______________ Controller / firmware: ______________ Date: __________ T
 - [ ] Each jog-pad arrow moves the right axis in the right direction by that axis's step, at the XY or Z feed (see section 14).
 - [ ] Keyboard control, **Virtual** on: arrows move only the ghost and the DRO; nothing is sent (check the console).
 - [ ] Keyboard control, Virtual off: X / + / 5 / Enter shows a ghost; the second Enter moves 5 mm; Esc at each step backs out.
-- [ ] **End** feed-holds; **Resume** continues; **KILL** (pad, status bar or any machine window) stops the spindle and retracts Z without hitting the top stop.
+- [ ] **End** feed-holds; **Resume** continues; **KILL** (the large red button at the bottom right of the main window, or of the window you are in) stops the spindle and retracts Z without hitting the top stop.
 
 ## 4. Speed multiplier
 
@@ -101,7 +101,7 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 2. Firmware identified: ____________________________________
 3. Not in alarm (Unlock or Home, as offered): _______________
 4. Position verified (Home, or Verify position for a machine without switches): ______
-5. Preflight done (preflight window, each axis moved both ways and ticked): ______
+5. Preflight done (preflight window: each axis jogged a short way, workspace clear, spindle test, all ticked): ______
 6. Ready: one pad jog of 1 mm on each axis moves exactly 1 mm: ______
 
 - [ ] Every disabled button shows why in its tool tip, and every refused click writes the reason in the terminal and status bar.
@@ -118,19 +118,50 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 ## 14. Jog pad: directions and steps
 
-- [ ] With the machine's axes as labelled, X+ / X− / Y+ / Y− move the way the arrows point; if not, **Flip X arrows** / **Flip Y arrows** fixes it and is remembered for this machine.
+- [ ] Seen from above with Y0 at the back, the bottom arrow (Y+) moves the table toward you and X+ moves right; if an axis moves the other way, **Flip X arrows** / **Flip Y arrows** in the preflight window (or the machine settings) fixes it and is remembered for this machine, for the pad and the keyboard.
 - [ ] The corner arrows move X and Y together in one move.
 - [ ] Each step (0.01, 0.1, 1, 10, 100 mm, or the inch steps) moves exactly that far; measure 10 mm and 100 mm with a rule or indicator.
 - [ ] **Custom...** `0.05in` moves 1.27 mm and stays in the list after restarting BasiCAM.
 - [ ] **Link X/Y** on: changing the X step changes the Y step; off: they are separate. Z always has its own step.
 - [ ] **Hold to move**: the axis moves while the arrow is held and stops at once on release.
-- [ ] **XY 0** asks first, raises Z to a safe height, then goes to work X0 Y0.
+- [ ] **X/Y ⌂** asks first, raises Z to a safe height (never above the Z soft limit), then goes to work X0 Y0 at the jog feeds.
+- [ ] **Z ⌂** raises Z to the top of its travel (or its soft limit); it never moves Z down.
 - [ ] Rotary machine: the A (or B / C) row turns by its step in degrees.
 - [ ] Keyboard arrows use the pad's steps (Shift x10, Ctrl /10).
 
 ## 15. Preflight jogs
 
-- [ ] Before the position is verified the preflight window offers only Home and Unlock (and KILL).
+- [ ] Before the position is verified the preflight window offers only Home and Unlock (and its KILL at the bottom right).
 - [ ] After verifying, the pad in the preflight window jogs each axis; a jog into a keep-out or past a limit is refused and nothing moves.
-- [ ] An axis's tick is offered only after it has moved both ways; normal jogs work only after every axis is ticked.
+- [ ] Right after homing every tick is offered (the spindle tick after the spindle test); normal jogs work only after every item is ticked.
 - [ ] The console and DRO stay usable while the preflight window is open.
+
+## 16. After a real home (v4)
+
+- [ ] Home from power-on (controller in alarm). While it homes, no "Controller not responding" appears, even if homing takes longer than 5 s.
+- [ ] When homing ends the preflight window opens with its arrows and ticks enabled at once.
+- [ ] The machine panel shows "Axis ends (from homing)" for X, Y and Z, and they match the machine (both switches of each axis).
+- [ ] At the switch an axis homed to, a jog toward the switch is refused and a jog away from it moves. Repeat at the other end of each axis after jogging there.
+- [ ] With a limit switch held pressed by hand, jogs toward that end are refused, jogs away work.
+
+## 17. KILL, jog feeds and spindle (v4)
+
+- [ ] There is exactly one KILL on each window that can move the machine, at its bottom right, red, about a tenth of the window across and down; it follows a window resize.
+- [ ] With the preflight window or the soft-limit wizard open, the main window's KILL can still be clicked, and Ctrl+Shift+K works from any BasiCAM window.
+- [ ] A new machine's pad shows XY 500 mm/min and Z 200 mm/min (or less, if the controller's `$110`-`$112` are low).
+- [ ] Spindle On / Off, the RPM is held to the controller's `$30`; the override buttons change the spindle speed in the status. Reverse only where the machine allows it.
+- [ ] Preflight **Spindle test** runs the spindle slowly for 3 s and stops it. Laser: the gated test fire instead.
+
+## 18. Machine mode and manual cut (air cut first)
+
+- [ ] **Machine** (top of the window) shows the machine panel on the right, the terminal at the bottom and the large preview; the project, workflow and setup panels are gone. **Design** brings them back. Switching does not disconnect.
+- [ ] Manual cut: pick a tool and material; feed, plunge and RPM fill in; Override lets you type your own.
+- [ ] Type X 10, Y 5, Z -1: X, Y and Z move together in one straight line (not one after another), and Z never goes down faster than the plunge feed.
+- [ ] A move that would pass an end of travel or enter a keep-out turns that field red with the reason, before you click anything; Run move stays greyed out.
+- [ ] Spindle switched by the controller: it starts by itself before the cut. Spindle switched by hand: **Check spindle** asks first, and Cancel sends nothing.
+- [ ] **Zero relative**, a few moves, then **Relative home** returns in one move; the relative DRO reads 0 and the absolute position stays shown.
+
+## 19. Window and theme
+
+- [ ] On this PC (including at 125 % / 150 % display scaling) the main window opens maximised, and its bottom edge, status bar and KILL sit above the taskbar.
+- [ ] **☀ Light** / **☾ Dark** (top right) switches the whole window, the 3D view and the terminal, and is remembered.

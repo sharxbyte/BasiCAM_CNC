@@ -238,7 +238,9 @@ class ToolLibraryDialog(QDialog):
         editor.addLayout(actions)
 
         self.preview = QtInteractor(self)
-        self.preview.set_background("#161f21")
+        from basicam.theme import color as theme_color
+
+        self.preview.set_background(theme_color("viewport_bg"))
         self.preview.add_axes(line_width=2)
         self.preview.interactor.setToolTip("Cutting edges in orange, flutes in green, neck and shank in grey.")
         self.preview.interactor.setMinimumHeight(120)

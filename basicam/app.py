@@ -18,7 +18,7 @@ except ImportError:
     pyvista_cad = None
     HAS_PYVISTA_CAD = False
 from PySide6.QtCore import QEvent, QPoint, QRect, QSettings, QUrl, QTimer, Qt
-from PySide6.QtGui import QAction, QFont, QKeySequence, QColor, QDesktopServices
+from PySide6.QtGui import QAction, QFont, QKeySequence, QColor, QDesktopServices, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -80,6 +80,9 @@ from basicam.materials import MaterialStore
 from basicam.machine_profiles import RotaryDeviceDialog
 from basicam.tool_changer import ToolChanger, ToolTable, tool_change_block, tools_not_loaded
 from basicam.about import APP_VERSION, show_terms_dialog
+from basicam.kill_button import KillButton
+from basicam.manual_cut import CutValues, ManualCutTab, cut_lines
+from basicam.jog_pad import capped_feeds
 from basicam.auxiliaries import AUX_KINDS, AuxOutput, aux_lines, default_aux_for, missing_required
 from basicam.usage_tracking import ITEMS as USAGE_ITEMS, JobUsage, UsageStore, format_usage, usage_from_program
 from basicam.sketch_interaction import (
@@ -187,6 +190,7 @@ from basicam.operation_stack import OperationDropArea, OperationRow, move_operat
 from basicam.ui_tips import apply_tooltips
 from basicam.machine_profiles import (
     BedFitDialog,
+    ends_from_homing,
     MachineProfile,
     MachineStore,
     PreflightDialog,
@@ -252,7 +256,7 @@ from basicam.transforms import (
     transform_mesh,
     transform_part,
 )
-from basicam.theme import COLORS, TOKENS, activate as activate_theme, color as theme_color, is_red
+from basicam.theme import COLORS, TOKENS, activate as activate_theme, color as theme_color, is_red, theme_mode
 from basicam.display_modes import (
     DISPLAY_MODES,
     LIGHTING_DEFAULTS,
@@ -269,6 +273,25 @@ KILL_Z_MACHINE_TOP_MM = 0.0     # machine-coordinate Z at the top stop (GRBL def
 KILL_Z_STOP_MARGIN_MM = 1.0     # stay this far below the stop
 KILL_UNLOCKABLE_ALARMS = {3, 6}  # reset-caused alarms only: 3 = reset while in motion, 6 = homing reset
 KILL_POLL_MS = 100
+KILL_SHORTCUT = "Ctrl+Shift+K"  # application-wide: works from every BasiCAM window (v4 Block 3)
+SPINDLE_TEST_S = 3.0           # preflight spindle test duration (v4 Block 6)
+HOMING_TIMEOUT_S = 120.0
+
+
+def _shrinkable(widget) -> None:
+    """A label that may be narrower than its text (it elides / wraps) so it never sets the window's
+    minimum width; a maximised window then always fits the screen's work area (v4 Block 11)."""
+    policy = widget.sizePolicy()
+    policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+    widget.setSizePolicy(policy)
+    widget.setMinimumWidth(40)
+
+
+def _shrinkable_combo(combo) -> None:
+    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(6)
+# v4 Block 10: Ready checklist steps whose control is already on the machine panel (no second button)
+CHECKLIST_ACTIONS_ON_PANEL = frozenset({"Connect", "Home", "Unlock", "Verify position", "Limit-switch test"})        # a homing cycle may take this long with no status reports (v4 Block 1)
 GRID_LINE_WIDTH = 1.0           # origin axes use the same line width as the grid
 KILL_HOLD_TIMEOUT_S = 2.0
 KILL_RESET_SETTLE_S = 0.6
@@ -760,6 +783,8 @@ class CamWorkspaceTabsMixin:
 
     def init_cam_tabs_dock(self) -> None:
         self.cam_tabs = QTabWidget(self)
+        self.cam_tabs.setUsesScrollButtons(True)  # many tabs scroll instead of widening the window (v4 Block 11)
+        self.cam_tabs.tabBar().setExpanding(False)
         self.cam_tabs.addTab(self._build_tools_speeds_tab(), "Tools & Speeds")
         self.cam_tabs.addTab(self._build_fixtures_envelope_tab(), "Fixtures & Envelope")
         self.cam_tabs.addTab(self._build_sim_post_tab(), "Sim & Post")
@@ -1593,8 +1618,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self._build_project_panel())
+        self.project_panel = self._build_project_panel()
+        self.project_panel_area = self._scroll_wrap(self.project_panel)  # scrolls on short screens (v4 Block 11)
+        self.project_panel_area.setMinimumWidth(220)
+        splitter.addWidget(self.project_panel_area)
         splitter.addWidget(self._build_view_panel())
+        self.main_splitter = splitter
         splitter.setSizes([245, 900])
         root_layout.addWidget(splitter, 1)
         self.setCentralWidget(root)
@@ -1609,13 +1638,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._apply_machine_visibility()
         self._set_machine_controls()  # menu commands start disabled until a controller is identified
         self.statusBar().showMessage("Ready")
-        self.main_kill_button = QPushButton("KILL")
-        self.main_kill_button.setObjectName("mainKillButton")
-        self.main_kill_button.setToolTip("Feed hold, soft reset, spindle and beam off. Always here, whatever panels are open.")
-        self.main_kill_button.setStyleSheet("QPushButton#mainKillButton { font-weight: 800; padding: 2px 18px; }")
-        self.main_kill_button.clicked.connect(self._kill_machine)
+        # v4 Block 3: the window's one KILL, bottom right, red, a tenth of the window each way
+        self.main_kill_button = KillButton(self._kill_machine, host=self, overlay=True,
+                                           reserve=self._reserve_kill_space)
         self.main_kill_button.setEnabled(False)
-        self.statusBar().addPermanentWidget(self.main_kill_button)
+        self.main_kill_button.show()
+        self.kill_button = self.main_kill_button  # v4 Block 3: the one KILL is the window's bottom-right one
+        self.kill_shortcut = QShortcut(QKeySequence(KILL_SHORTCUT), self)
+        self.kill_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)  # works from every BasiCAM window
+        self.kill_shortcut.activated.connect(self._kill_machine)
         self.statusBar().setStyleSheet(
             f"background:{COLORS['panel']};color:{COLORS['muted']};padding:5px 10px"
         )
@@ -1650,8 +1681,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         return ok
 
     def _tools_changed(self) -> None:
-        """Every tool list reads self.tools: operation combo, Tools & Speeds, tool table."""
+        """Every tool list reads self.tools: operation combo, Tools & Speeds, tool table, manual cut."""
         self._refresh_tool_combo()
+        if hasattr(self, "manual_cut_tab"):
+            self.manual_cut_tab.reload()
         self._refresh_library_combo()
         if hasattr(self, "_refresh_tool_table_panel"):
             try:
@@ -1870,6 +1903,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.jog_feed.setValue(float(state["jog_feed"]))
         if hasattr(self, "jog_pad"):
             self.jog_pad.apply_state(state.get("jog_pad"))
+            legacy = {a: on for a, on in self.jog_pad.legacy_flip.items() if on}
+            machine = self.current_machine
+            if legacy and not (machine.jog_flip_x or machine.jog_flip_y):
+                # v4 Block 4: flips moved from the pad state to the machine profile (migrated once)
+                machine.jog_flip_x = bool(legacy.get("X", False))
+                machine.jog_flip_y = bool(legacy.get("Y", False))
+                self.machine_store.save(machine)
+            self._apply_jog_flips()
+            self._apply_feed_caps()  # v4 Block 5: a machine with no saved pad feeds gets the capped defaults
         if state.get("tool") and hasattr(self, "tool_name"):
             index = self.tool_name.findText(str(state["tool"]))
             if index >= 0:
@@ -1878,9 +1920,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _sync_machine_profile(self) -> None:
         profile = self.current_machine.kinematics_profile() if self.current_machine else MachineKinematicsProfile()
         self.envelope_checker = MachineEnvelopeChecker(profile)
-        if hasattr(self, "jog_pad") and self.current_machine is not None:
-            feeds = tuple(self.current_machine.max_feed_mm_min) + (None, None, None)
-            self.jog_pad.set_feed_limits(min(feeds[0] or 1e9, feeds[1] or 1e9), feeds[2])
+        self._apply_feed_caps()
         self._apply_machine_visibility()
         if hasattr(self, "usage_table"):
             self._refresh_aux_usage_panel()
@@ -1906,6 +1946,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         traits = self.machine_traits()
         show_all = self._show_all_machine_options()
+        if hasattr(self, "spindle_group"):
+            self.spindle_group.setTitle("Laser" if "laser" in traits else "Spindle")  # v4 Block 6
 
         def shown(rule) -> bool:
             return show_all or ui_visibility.visible(rule, traits)
@@ -1996,7 +2038,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
         wizard = SoftLimitWizard(copy.deepcopy(self.current_machine), self.safety, self.tools, position, self,
                                  pad=self.make_jog_pad(), kill=self._kill_machine)
-        if wizard.exec() == QDialog.DialogCode.Accepted:
+        # v4 Block 3: non-modal, so the main window's KILL and console stay usable while it is open
+        wizard.setModal(False)
+        wizard.finished.connect(lambda result, wz=wizard: self._soft_limit_wizard_finished(wz, result))
+        self._soft_limit_wizard = wizard
+        wizard.show()
+
+    def _soft_limit_wizard_finished(self, wizard, result: int) -> None:
+        self._soft_limit_wizard = None
+        if result == QDialog.DialogCode.Accepted:
             self.current_machine = wizard.machine
             self.machine_store.save(self.current_machine)
             self._save_machine_state()
@@ -2015,12 +2065,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             "home": self._home_machine,
             "unlock": self._unlock_machine,
             "hold": lambda: self._send_realtime(b"!", "Feed hold"),
-            "kill": self._kill_machine,
         }
-        dialog = PreflightDialog(self.current_machine, axes, self, pad=pad, actions=actions)
+        dialog = PreflightDialog(self.current_machine, axes, self, pad=pad, actions=actions, kill=self._kill_machine,
+                                 flips=self._jog_flips(), on_flip=self.set_jog_flip,
+                                 spindle_test=self.preflight_spindle_test, spindle_kind=self._spindle_kind())
         dialog.finished.connect(lambda result, d=dialog: self._preflight_finished(d, result))
         self._preflight_dialog = dialog
-        self.terminal_core.log("warning", "Preflight: move each axis through its travel and tick it to enable motion.")
+        self.terminal_core.log("warning", "Preflight: check that each axis moves freely and the workspace is clear, "
+                                          "then tick each item to enable motion.")
         dialog.setModal(False)  # the console and DRO stay usable
         dialog.show()
         self._set_machine_controls()
@@ -2266,6 +2318,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._add_command(view_menu, "work_axes", "Assign work axes...", "", self._show_axes_assignment)
 
         window_menu = self.menuBar().addMenu("Window")
+        self._add_command(window_menu, "design_mode", "Design mode", "", lambda *_: self.set_ui_mode("design"))
+        self._add_command(window_menu, "machine_mode", "Machine mode", "", lambda *_: self.set_ui_mode("machine"))
+        window_menu.addSeparator()
         window_menu.addAction(self.terminal.toggleViewAction())
         self.terminal_collapse_action = QAction("Collapse terminal", self)
         self.terminal_collapse_action.setCheckable(True)
@@ -2288,7 +2343,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         tabs = QTabWidget()
         self.machine_tabs = tabs
         machine = QWidget()
-        machine_layout = QHBoxLayout(machine)
+        # v4 Block 10: one column in the order senders use: connection, DRO with zeroing, Ready
+        # checklist, jog pad, machine actions, spindle, program
+        machine_layout = QVBoxLayout(machine)
         connection_panel = QVBoxLayout()
         machine_row = QHBoxLayout()
         machine_row.addWidget(QLabel("Machine"))
@@ -2332,7 +2389,6 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.machine_diag_label.setWordWrap(True)
         self.machine_diag_label.setVisible(False)
         connection_panel.addWidget(self.machine_diag_label)
-        self._build_ready_checklist(connection_panel)
         pins_row = QHBoxLayout()
         self.pins_label = QLabel("Inputs: -")
         self.pins_label.setToolTip("Limit switches and inputs the controller reports as active (Pn:).")
@@ -2342,17 +2398,27 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.limit_test_button.clicked.connect(lambda *_: self.open_limit_switch_test())
         pins_row.addWidget(self.limit_test_button)
         connection_panel.addLayout(pins_row)
-        self.position_verified_box = QCheckBox("Machine position homed / verified")
-        self.position_verified_box.toggled.connect(self._set_position_verified)
-        connection_panel.addWidget(self.position_verified_box)
+        self.axis_ends_label = QLabel("")  # v4 Block 2: each axis's ends as measured by homing
+        self.axis_ends_label.setWordWrap(True)
+        self.axis_ends_label.setVisible(False)
+        connection_panel.addWidget(self.axis_ends_label)
         self.dro_label = QLabel("DRO ΔX: +0.000  ΔY: +0.000  ΔZ: +0.000 mm")
         self.dro_label.setObjectName("panelTitle")
         connection_panel.addWidget(self.dro_label)
-
-        zero_btn = QPushButton("Zero work (G10)")
-        zero_btn.clicked.connect(self._set_work_zero_reference)
-        connection_panel.addWidget(zero_btn)
-        machine_layout.addLayout(connection_panel, 2)
+        zero_row = QHBoxLayout()  # zero buttons beside the DRO, one per axis and all
+        self.zero_buttons: dict[str, QPushButton] = {}
+        for key, text in (("X", "Zero X"), ("Y", "Zero Y"), ("Z", "Zero Z"), ("XYZ", "Zero all")):
+            button = QPushButton(text)
+            button.setToolTip(f"Set work {'X, Y and Z' if key == 'XYZ' else key} to 0 at the current position (G10 L20 P1).")
+            button.clicked.connect(lambda _c=False, k=key: self.zero_work_axes(k))
+            zero_row.addWidget(button)
+            self.zero_buttons[key] = button
+        connection_panel.addLayout(zero_row)
+        self._build_ready_checklist(connection_panel)
+        self.position_verified_box = QCheckBox("Machine position homed / verified")
+        self.position_verified_box.toggled.connect(self._set_position_verified)
+        connection_panel.addWidget(self.position_verified_box)
+        machine_layout.addLayout(connection_panel)
 
         jog_group = QGroupBox("Manual controller")
         jog_layout = QGridLayout(jog_group)
@@ -2364,8 +2430,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         # v3 Block 9: X/Y cross with diagonals, Z beside it, per-axis increments, KILL on the pad
         self.jog_pad = JogPad(
             jog=lambda moves, feed: self._jog_moves(moves, feed),
-            kill=self._kill_machine,
             go_to_zero=self.go_to_work_zero_xy,
+            z_home=self.go_to_z_top,
             jog_hold=self._jog_hold,
             jog_cancel=self._jog_cancel,
             parse=lambda text: parse_length_to_mm(text, 25.4 if self.units.display is LengthUnit.INCHES else 1.0),
@@ -2398,74 +2464,84 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         machine_layout.addWidget(jog_group)
 
         actions_layout = QVBoxLayout()
+        machine_row_actions = QHBoxLayout()
         self.home_button = QPushButton("Home ($H)")
         self.home_button.clicked.connect(self._home_machine)
-        actions_layout.addWidget(self.home_button)
+        machine_row_actions.addWidget(self.home_button)
         self.unlock_button = QPushButton("Unlock alarm ($X)")
         self.unlock_button.clicked.connect(self._unlock_machine)
-        actions_layout.addWidget(self.unlock_button)
-        self.hold_button = QPushButton("Feed hold")
-        self.hold_button.clicked.connect(lambda: self._send_realtime(b"!", "Feed hold"))
-        actions_layout.addWidget(self.hold_button)
-        self.resume_button = QPushButton("Resume")
-        self.resume_button.clicked.connect(lambda: self._send_realtime(b"~", "Cycle start"))
-        actions_layout.addWidget(self.resume_button)
-        kill_row = QHBoxLayout()
-        self.kill_button = QPushButton("Kill")
-        self.kill_button.setObjectName("killButton")
-        self.kill_button.setStyleSheet(
-            """
-            QPushButton#killButton {
-                background-color: #3a4245;
-                color: #6b787a;
-                border: 1px solid #3a4245;
-                font-weight: bold;
-                padding: 10px 20px;
-            }
-            QPushButton#killButton:hover {
-                background-color: #4a5255;
-                color: #8b989a;
-            }
-            QPushButton#killButton:pressed {
-                background-color: #313739;
-            }
-        """
-        )
-        self.kill_button.clicked.connect(self._kill_machine)
-        kill_row.addWidget(self.kill_button, 1)
-        actions_layout.addLayout(kill_row)
+        machine_row_actions.addWidget(self.unlock_button)
         self.reset_controller_button = QPushButton("Soft reset")
         self.reset_controller_button.clicked.connect(self._reset_machine_controller)
-        actions_layout.addWidget(self.reset_controller_button)
-        spindle_row = QHBoxLayout()
+        machine_row_actions.addWidget(self.reset_controller_button)
+        actions_layout.addLayout(machine_row_actions)
+        self.hold_button = QPushButton("Feed hold")
+        self.hold_button.clicked.connect(lambda: self._send_realtime(b"!", "Feed hold"))
+        self.resume_button = QPushButton("Resume")
+        self.resume_button.clicked.connect(lambda: self._send_realtime(b"~", "Cycle start"))
+        # v4 Block 6: spindle controls beside the jog pad (laser machines: the gated test fire instead)
+        self.spindle_group = QGroupBox("Spindle")
+        spindle_layout = QGridLayout(self.spindle_group)
         self.spindle_rpm = self._int_spin(5000, 1, 60000)
-        spindle_row.addWidget(self.spindle_rpm)
-        self.spindle_start_button = QPushButton("Spindle on")
+        self.spindle_rpm.setSuffix(" rpm")
+        spindle_layout.addWidget(self.spindle_rpm, 0, 0)
+        self.spindle_direction = QComboBox()
+        self.spindle_direction.addItems(["CW (M3)", "CCW (M4)"])
+        self.spindle_direction.setToolTip("Reverse (M4) only on machines whose spindle may run backwards (machine settings).")
+        spindle_layout.addWidget(self.spindle_direction, 0, 1)
+        self.spindle_start_button = QPushButton("On")
         self.spindle_start_button.clicked.connect(self._start_spindle)
-        spindle_row.addWidget(self.spindle_start_button)
+        spindle_layout.addWidget(self.spindle_start_button, 0, 2)
         self.spindle_stop_button = QPushButton("Off")
-        self.spindle_stop_button.clicked.connect(lambda: self._send_machine_line("M5"))
-        spindle_row.addWidget(self.spindle_stop_button)
-        actions_layout.addLayout(spindle_row)
+        self.spindle_stop_button.clicked.connect(self._stop_spindle)
+        spindle_layout.addWidget(self.spindle_stop_button, 0, 3)
+        self.spindle_override_down = QPushButton("−10 %")
+        self.spindle_override_reset = QPushButton("100 %")
+        self.spindle_override_up = QPushButton("+10 %")
+        for column, (button, code, text) in enumerate((
+                (self.spindle_override_down, b"\x9b", "Spindle override -10 %"),
+                (self.spindle_override_reset, b"\x99", "Spindle override 100 %"),
+                (self.spindle_override_up, b"\x9a", "Spindle override +10 %"))):
+            button.setToolTip(text)
+            button.clicked.connect(lambda _c=False, c=code, d=text: self._spindle_override(c, d))
+            spindle_layout.addWidget(button, 1, column)
+        self.spindle_state_label = QLabel("Spindle off")
+        self.spindle_state_label.setObjectName("mutedText")
+        spindle_layout.addWidget(self.spindle_state_label, 1, 3)
+        self.laser_test_button = QPushButton("Laser test fire")
+        self.laser_test_button.setToolTip("1 % power for 0.1 s; needs Options > Safety: Allow laser Test fire.")
+        self.laser_test_button.clicked.connect(lambda *_: self.test_fire())
+        spindle_layout.addWidget(self.laser_test_button, 2, 0, 1, 4)
+        actions_layout.addWidget(self.spindle_group)
+        # program row: start, pause, resume, stop together (v4 Block 10)
+        program_group = QGroupBox("Program")
+        program_row = QHBoxLayout(program_group)
+        self.run_program_button = QPushButton("Run program")
+        self.run_program_button.setObjectName("primaryButton")
+        self.run_program_button.setToolTip("Post the project's operations and stream them (checked first, asks before starting).")
+        self.run_program_button.clicked.connect(lambda *_: self.run_current_program())
+        self.stop_program_button = QPushButton("Stop")
+        self.stop_program_button.setToolTip("Stop sending the program (use KILL to stop the machine at once).")
+        self.stop_program_button.clicked.connect(lambda *_: self.stop_program_stream())
+        for button in (self.run_program_button, self.hold_button, self.resume_button, self.stop_program_button):
+            program_row.addWidget(button)
+        actions_layout.addWidget(program_group)
         machine_layout.addLayout(actions_layout)
-        manual_cut_group = QGroupBox("Manual cut · mm")
-        manual_layout = QFormLayout(manual_cut_group)
-        self.manual_cut_dir = QComboBox()
-        self.manual_cut_dir.addItems(["X+", "X-", "Y+", "Y-", "Z+", "Z-"])
-        manual_layout.addRow("Axis", self.manual_cut_dir)
-        self.manual_cut_distance = self._double_spin(5.0, 0.01, 500.0, 2)
-        manual_layout.addRow("Move", self.manual_cut_distance)
-        self.manual_cut_feed = self._double_spin(300.0, 1.0, 5000.0, 1)
-        manual_layout.addRow("Feed", self.manual_cut_feed)
-        self.manual_cut_rpm = self._int_spin(5000, 0, 60000)
-        manual_layout.addRow("RPM", self.manual_cut_rpm)
-        self.manual_cut_spindle_running_box = QCheckBox("Spindle already running")
-        manual_layout.addRow("", self.manual_cut_spindle_running_box)
-        run_cut_btn = QPushButton("Run cut")
-        run_cut_btn.clicked.connect(self._execute_manual_cut)
-        manual_layout.addRow(run_cut_btn)
-        machine_layout.addWidget(manual_cut_group)
-        tabs.addTab(machine, "Machine")
+        machine_layout.addStretch(1)
+        tabs.addTab(self._scroll_wrap(machine), "Machine")
+        # v4 Block 9: manual cut, guarded live
+        self.manual_cut_tab = ManualCutTab(
+            tools=lambda: list(getattr(self, "tools", []) or []),
+            current_tool=lambda: self.tool_name.currentText() if hasattr(self, "tool_name") else "",
+            materials=lambda: self.material_store.names() if hasattr(self, "material_store") else [],
+            current_material=self._stock_material_name,
+            recommend=self._manual_cut_values,
+            position=self._manual_cut_position,
+            check=self._manual_cut_check,
+            run=self.run_manual_cut,
+        )
+        self.manual_cut_tab.set_error_color(theme_color("error"))
+        tabs.addTab(self._scroll_wrap(self.manual_cut_tab), "Manual cut")
 
         self.console_view = TerminalView(self.terminal_core)
         self.console_view.submitted.connect(lambda text: self._send_console_command(text, self.console_view))
@@ -2476,8 +2552,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             "info", "Disconnected. Connect a GRBL-compatible controller to query status or send commands."
         )
         tabs.addTab(self.console_view, "Console")
-        tabs.addTab(self._build_tool_table_panel(), "Tool table")
-        tabs.addTab(self._build_aux_usage_panel(), "Auxiliaries & usage")
+        tabs.addTab(self._scroll_wrap(self._build_tool_table_panel()), "Tool table")
+        tabs.addTab(self._scroll_wrap(self._build_aux_usage_panel()), "Auxiliaries & usage")
 
         self.machine_timer = QTimer(self)
         self.machine_timer.setInterval(100)
@@ -3870,6 +3946,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._record_fault(line)
             if line.startswith("$") and "=" in line:
                 self.grbl_settings.update(parse_grbl_settings([line]))
+                if line.startswith(("$110=", "$111=", "$112=")):
+                    self._apply_feed_caps()  # v4 Block 5: the controller's max rates cap the jog feeds
             self._stream_ack(line)
             if not self._program_running():
                 self._ack_received(line)
@@ -3888,10 +3966,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 self._update_dro_readout()
                 if status.state.casefold() == "home":
                     self.homing_in_progress = True
-                elif status.state.casefold() == "idle" and self.homing_in_progress:
+                    self._homing_seen_home = True
+                elif status.state.casefold() == "idle" and self.homing_in_progress and (
+                        getattr(self, "_homing_ok", True) or getattr(self, "_homing_seen_home", False)):
+                    # v4 Block 1: an Idle report queued before $H started is not "homed"; wait for
+                    # $H's ok (sent when the cycle ends) or a Home -> Idle change
                     self.homing_in_progress = False
+                    self._homing_seen_home = False
                     self.position_verified = True
                     self.position_verified_box.setChecked(True)
+                    self._homing_finished()
                 elif status.state.casefold().startswith("alarm"):
                     self.position_verified = False
                     self.position_verified_box.setChecked(False)
@@ -3952,6 +4036,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _status_received(self, status) -> None:
         self._last_status_at = self._clock()
+        tab = getattr(self, "manual_cut_tab", None)
+        position = tuple(status.machine_position or status.work_position or ())
+        if tab is not None and position != getattr(self, "_manual_cut_last_position", None):
+            self._manual_cut_last_position = position
+            tab.refresh_check()  # the live check depends on where the machine is now
         if getattr(self, "_not_responding", False):
             self._not_responding = False
             self.terminal_core.log("info", "The controller is responding again. Verify the position before moving.")
@@ -4010,6 +4099,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         if getattr(self, "_not_responding", False):
             return
+        if getattr(self, "homing_in_progress", False) and \
+                self._clock() - getattr(self, "_homing_started_at", self._clock()) <= HOMING_TIMEOUT_S:
+            return  # many boards do not answer '?' during the homing seek (v4 Block 1)
         if self._clock() - getattr(self, "_last_status_at", self._clock()) <= 5.0:
             return
         self._not_responding = True
@@ -4038,7 +4130,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.grbl_controller.send_line("$$")
 
         dialog = LimitSwitchTestDialog(self, axes=caps.axes or "XYZ", settings=self.grbl_settings,
-                                       firmware=getattr(caps, "firmware", "grbl"), send_setting=send_setting)
+                                       firmware=getattr(caps, "firmware", "grbl"), send_setting=send_setting,
+                                       kill=self._kill_machine)
         self.limit_test_dialog = dialog
         if self.grbl_status is not None:
             dialog.update_pins(self.grbl_status.pins)
@@ -4072,8 +4165,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 positions.update({n: v for n, v in (getattr(status, "axis_values", ()) or ()) if n not in "XYZ"})
             dialog.update_status(positions, status.pins if status is not None else "", {
                 "home": self.readiness("home").allowed, "unlock": self.readiness("unlock").allowed,
-                "hold": self.readiness("hold").allowed, "kill": connected,
-            })
+                "hold": self.readiness("hold").allowed,
+            }, verified=bool(self.position_verified), connected=bool(connected))
         for pad in [p for p in getattr(self, "extra_pads", []) if _alive(p)]:
             gate = self.readiness("preflight_jog") if getattr(pad, "preflight", False) else jog
             if identified:
@@ -4082,14 +4175,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if hasattr(self, "main_kill_button"):
             self.main_kill_button.setEnabled(bool(connected))
         for button, action in ((self.home_button, "home"), (self.unlock_button, "unlock"), (self.hold_button, "hold"),
-                               (self.resume_button, "resume"), (self.spindle_start_button, "spindle")):
+                               (self.resume_button, "resume"), (self.spindle_start_button, "spindle"),
+                               (self.run_program_button, "stream")):
             result = self.readiness(action)
             button.setEnabled(result.allowed)
             button.setToolTip("" if result.allowed else self._why(result))
         verify = self.readiness("verify")
         self.position_verified_box.setEnabled(verify.allowed or self.position_verified)
-        self.kill_button.setEnabled(bool(connected))
         self.reset_controller_button.setEnabled(bool(connected))
+        self._update_spindle_controls(connected, identified)
         self._set_machine_menu_state(connected, identified, state, motion_ok, axes, controller_idle)
         self._refresh_ready_checklist()
         self.spindle_stop_button.setEnabled(bool(idle or state.casefold() in {"run", "jog"}))
@@ -4182,7 +4276,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if text == "ALARM" and fault.startswith("ALARM"):
             text = fault.split(":")[0]  # e.g. "ALARM 1"
         colors = {"RUNNING": theme_color("warning"), "Connected - ready": theme_color("ok")}
-        color = theme_color("error") if text.startswith("ALARM") else colors.get(text, "#9fb0b3")
+        color = theme_color("error") if text.startswith("ALARM") else colors.get(text, theme_color("muted"))
         self.machine_state_indicator.setText(text)
         self.machine_state_indicator.setStyleSheet(f"color: {color}; font-weight: 700;")
 
@@ -4197,7 +4291,67 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _terminal_takeover(self, machine_dock_visible: bool) -> None:
         if hasattr(self, "terminal"):
+            if getattr(self, "ui_mode", "design") == "machine":
+                self.terminal.takeover(False)  # Machine mode: the terminal is the console
+                return
             self.terminal.takeover(bool(machine_dock_visible))
+
+    # ------------------------------------------------------------ Design / Machine mode (v4 Block 8)
+    MODE_HIDDEN_IN_MACHINE = ("through_toggle", "measure_button", "measure_result", "open_part_button")
+
+    def set_ui_mode(self, mode: str) -> None:
+        """Switch the main window's layout. Never disconnects, stops a program or changes the project."""
+        mode = "machine" if mode == "machine" else "design"
+        previous = getattr(self, "ui_mode", "design")
+        if getattr(self, "_mode_applied", False):
+            if previous == mode:
+                self._sync_mode_buttons()
+                return
+            self.settings.setValue(f"window/state_{previous}", self.saveState())
+        self.ui_mode = mode
+        self._mode_applied = True
+        self.settings.setValue("ui/mode", mode)
+        machine = mode == "machine"
+        restored = False
+        state = self.settings.value(f"window/state_{mode}")
+        if state:
+            try:
+                restored = bool(self.restoreState(state))
+            except TypeError:
+                restored = False
+        if machine and not restored:
+            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.machine_dock)
+            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.terminal)
+            self.resizeDocks([self.machine_dock], [max(460, self.width() // 3)], Qt.Orientation.Horizontal)
+        elif not machine and not restored:
+            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.machine_dock)
+            self.machine_dock.hide()
+        # what each mode shows, whatever the saved layout says
+        self.project_panel.setVisible(not machine)
+        self.project_panel_area.setVisible(not machine)
+        self.cam_tabs_dock.setVisible(not machine)
+        for name in self.MODE_HIDDEN_IN_MACHINE:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setVisible(not machine)
+        if machine:
+            self.machine_dock.show()
+            self.terminal.show()
+            self.terminal.takeover(False)
+        self._set_machine_tab_visible("Console", not machine)  # the terminal is the console in Machine mode
+        self._sync_mode_buttons()
+
+    def _sync_mode_buttons(self) -> None:
+        for key, button in getattr(self, "mode_buttons", {}).items():
+            button.setChecked(key == getattr(self, "ui_mode", "design"))
+
+    def _set_machine_tab_visible(self, title: str, visible: bool) -> None:
+        tabs = getattr(self, "machine_tabs", None)
+        if tabs is None:
+            return
+        for index in range(tabs.count()):
+            if tabs.tabText(index) == title:
+                tabs.setTabVisible(index, visible)
 
     def _toggle_terminal_collapsed(self, collapsed: bool) -> None:
         self.terminal.set_collapsed(bool(collapsed), manual=True)
@@ -4383,14 +4537,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         """Another jog pad (preflight, soft-limit wizard): same guarded jogs, KILL and settings."""
         pad = JogPad(
             jog=lambda moves, feed: self._jog_moves(moves, feed, preflight=getattr(pad, "preflight", False)),
-            kill=self._kill_machine,
             go_to_zero=self.go_to_work_zero_xy,
+            z_home=self.go_to_z_top,
             jog_hold=lambda axis, sign, feed: self._jog_hold(axis, sign, feed, preflight=getattr(pad, "preflight", False)),
             jog_cancel=self._jog_cancel,
             parse=lambda text: parse_length_to_mm(text, 25.4 if self.units.display is LengthUnit.INCHES else 1.0),
             inches=self.units.display is LengthUnit.INCHES,
         )
         pad.apply_state(self.jog_pad.state())
+        for axis, on in self._jog_flips().items():
+            pad.set_flip(axis, on)
         self.extra_pads = [p for p in getattr(self, "extra_pads", []) if _alive(p)] + [pad]
         self._set_machine_controls()
         return pad
@@ -4427,8 +4583,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if self.last_wco is None or self.current_machine is None:
             self._refuse(readiness_rules.Readiness(False, "The work zero is not known yet.", "Zero work"), "Go to work zero")
             return False
-        safe_z = self.current_machine.hard_bounds("Z")[1] - 2.0
-        lines = [f"G53 G0 Z{safe_z:.3f}", "G90 G0 X0 Y0"]
+        safe_z = self._z_top(2.0)
+        # v4 Block 5: at the pad's jog feeds, not at the controller's full rapid rate
+        z_feed, xy_feed = self.jog_pad.feed_for({"Z": 1}), self.jog_pad.feed_for({"X": 1})
+        lines = [f"G53 G1 Z{safe_z:.3f} F{z_feed:.1f}", f"G90 G1 X0 Y0 F{xy_feed:.1f}"]
         answer = QMessageBox.question(
             self, "Go to work zero", "Raise Z to a safe height, then move to work X0 Y0?\n\n" + "\n".join(lines),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
@@ -4446,6 +4604,90 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._send_machine_line(line)
             self._expect_ok(line)
         return True
+
+    def _feed_maxima(self) -> tuple[float | None, float | None]:
+        """Largest allowed jog feeds (mm/min): the controller's max rates where reported, else the profile's."""
+        settings = getattr(self, "grbl_settings", {}) or {}
+        machine = getattr(self, "current_machine", None)
+        xy = [float(settings[k]) for k in (110, 111) if settings.get(k)]
+        z = [float(settings[112])] if settings.get(112) else []
+        if machine is not None:
+            xy += [float(v) for v in machine.max_feed_mm_min[:2] if v]
+            z += [float(machine.max_feed_mm_min[2])] if machine.max_feed_mm_min[2] else []
+        return (min(xy) if xy else None, min(z) if z else None)
+
+    def _apply_feed_caps(self) -> None:
+        """v4 Block 5: pad feeds never exceed the maximum rates; new machines get the capped defaults."""
+        if not hasattr(self, "jog_pad"):
+            return
+        machine = getattr(self, "current_machine", None)
+        xy_max, z_max = self._feed_maxima()
+        xy_default, z_default = capped_feeds(getattr(self, "grbl_settings", {}),
+                                             machine.max_feed_mm_min if machine is not None else None)
+        for pad in [self.jog_pad] + [p for p in getattr(self, "extra_pads", []) if _alive(p)]:
+            pad.set_feed_limits(xy_max, z_max)
+            pad.apply_default_feeds(xy_default, z_default)
+
+    def _kill_retract_feed(self) -> float:
+        """KILL's Z retract feed: 600 mm/min, never more than half the controller's Z max rate."""
+        settings = getattr(self, "grbl_settings", {}) or {}
+        feed = KILL_Z_FEED_MM_MIN
+        if settings.get(112):
+            feed = min(feed, 0.5 * float(settings[112]))
+        return max(1.0, feed)
+
+    def _jog_flips(self) -> dict[str, bool]:
+        machine = getattr(self, "current_machine", None)
+        return {"X": bool(getattr(machine, "jog_flip_x", False)), "Y": bool(getattr(machine, "jog_flip_y", False))}
+
+    def _apply_jog_flips(self) -> None:
+        flips = self._jog_flips()
+        for pad in [self.jog_pad] + [p for p in getattr(self, "extra_pads", []) if _alive(p)]:
+            for axis, on in flips.items():
+                pad.set_flip(axis, on)
+
+    def set_jog_flip(self, axis: str, on: bool) -> None:
+        """Flip an axis's jog arrows on the current machine (saved; pads and keyboard follow)."""
+        machine = self.current_machine
+        if machine is None:
+            return
+        setattr(machine, f"jog_flip_{axis.lower()}", bool(on))
+        self.machine_store.save(machine)
+        self._apply_jog_flips()
+        self.terminal_core.log("info", f"{axis} jog arrows {'flipped' if on else 'normal'} on {machine.name}.")
+
+    def _z_top(self, margin: float) -> float:
+        """Highest Z a move may go to: the hard top minus ``margin``, or the Z soft limit if it is lower
+        (the soft limit is enforced unless that direction is released)."""
+        machine = self.current_machine
+        hard_top = machine.hard_bounds("Z")[1] - margin
+        limit = machine.soft_limits.get("Z")
+        released = bool(limit and limit.released_max and self.motion_guard.release_allowed())
+        soft_top = machine.soft_bounds("Z")[1]
+        if soft_top is not None and not released:
+            return min(hard_top, soft_top - 0.01)
+        return hard_top
+
+    def go_to_z_top(self) -> bool:
+        """Pad Z ⌂: raise Z to the top of its travel minus the margin. Never moves Z down (asks; guarded)."""
+        result = self.readiness("jog")
+        if not result.allowed:
+            self._refuse(result, "Raise Z")
+            return False
+        if self.current_machine is None:
+            return False
+        top = self._z_top(KILL_Z_STOP_MARGIN_MM)
+        z_now = self.motion_guard.position()[2]
+        if z_now >= top - 1e-6:
+            self.statusBar().showMessage("Z is already at the top.", 4000)
+            return True
+        answer = QMessageBox.question(
+            self, "Raise Z", f"Raise Z to the top of its travel (machine Z {top:.3f})?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        return self._jog_moves({"Z": top - z_now}, self.jog_pad.feed_for({"Z": 1}))
 
     def _jog_cap(self, axis: str) -> float:
         """Largest single jog: the axis travel from the machine profile (the guard checks every target)."""
@@ -4528,7 +4770,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             colour = theme_color("ok") if done else (theme_color("accent") if key == nxt else theme_color("muted"))
             text.setStyleSheet(f"color: {colour};" + (" font-weight: 700;" if key == nxt else ""))
             button.setText(action)
-            button.setVisible(bool(action) and not done and key == nxt)
+            on_panel = action in CHECKLIST_ACTIONS_ON_PANEL  # v4 Block 10: the panel's own control is used
+            button.setVisible(bool(action) and not done and key == nxt and not on_panel)
+            if on_panel and not done and key == nxt:
+                text.setText(f"{mark}  {label}: use {action} below" if action != "Connect" else f"{mark}  {label}: Connect above")
+            text.setVisible(nxt is not None or key == "ready")  # one line once everything is ready
         if nxt is not None and self.grbl_controller is not None:
             result = self.readiness("jog")
             if not result.allowed:
@@ -4561,7 +4807,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _ack_received(self, line: str) -> None:
         pending = getattr(self, "_await_ok", [])
         if pending and (line == "ok" or line.lower().startswith("error")):
-            pending.pop(0)
+            command, _sent = pending.pop(0)
+            if command == "$H":
+                # GRBL answers $H only when the cycle has finished (v4 Block 1)
+                self._homing_ok = line == "ok"
+                if line != "ok":
+                    self.homing_in_progress = False
 
     def _check_missing_ok(self) -> None:
         pending = getattr(self, "_await_ok", [])
@@ -4569,6 +4820,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         state = self.grbl_status.state.casefold() if self.grbl_status is not None else ""
         command, sent_at = pending[0]
+        if command == "$H" and self._clock() - sent_at <= HOMING_TIMEOUT_S:
+            return  # $H is answered when the cycle ends, which can take a minute
         if state == "idle" and self._clock() - sent_at > 2.0:
             pending.pop(0)
             self.terminal_core.log("warning", f"No reply ('ok') to {command} within 2 s; check the terminal.")
@@ -4772,6 +5025,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         control = self.keyboard_control
         control.inches = self.units.display is LengthUnit.INCHES
         control.step_for = self.jog_pad.increment_mm  # v3 Block 9: the pad's per-axis increments
+        control.flip = self._jog_flips()  # v4 Block 4: the machine's flipped arrows apply to the keyboard too
         control.jog_feed = self.jog_pad.feed_for({"X": 1})
         control.cut_feed = self.feed.value() if hasattr(self, "feed") else control.cut_feed
         control.spindle_on = bool(self.grbl_status and self.grbl_status.spindle_rpm)
@@ -4929,11 +5183,104 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.homing_in_progress = True
+            self._homing_ok = False
+            self._homing_seen_home = False
+            self._homing_started_at = self._clock()
             self.position_verified = False
             self.position_verified_box.setChecked(False)
             self._send_machine_line("$H")
             self._expect_ok("$H")
             self._set_machine_controls()
+
+    def _reserve_kill_space(self, height: int, width: int) -> None:
+        """The status bar is as tall as the KILL overlay, and leaves room for it on the right."""
+        bar = self.statusBar()
+        bar.setFixedHeight(height)
+        bar.setContentsMargins(0, 0, width, 0)
+
+    # ------------------------------------------------------------ manual cut (v4 Block 9)
+    def _manual_cut_values(self, tool, material: str) -> CutValues:
+        rec = self.feeds_speeds_calc.recommend(
+            material=material, tool_diameter_mm=float(getattr(tool, "diameter_mm", 6.0) or 6.0),
+            flutes=max(1, int(getattr(tool, "flute_count", 2) or 2)), operation_kind="Rough",
+            max_rpm=self.spindle_rpm_limits()[1])
+        return CutValues(float(rec.feed_mm_min), float(rec.plunge_mm_min), int(rec.rpm), float(rec.stepdown_mm))
+
+    def _manual_cut_position(self):
+        status = self.grbl_status
+        if status is None or not (status.machine_position or status.work_position):
+            return None
+        machine = tuple(float(v) for v in self.motion_guard.position())
+        wco = tuple(float(v) for v in (self.last_wco or (0.0, 0.0, 0.0)))
+        work = tuple(machine[i] - wco[i] for i in range(3))
+        return work, machine
+
+    def _manual_cut_check(self, move, tool) -> list[tuple[str | None, str]]:
+        moves = {axis: value for axis, value in zip("XYZ", move) if abs(value) > 1e-9}
+        if not moves:
+            return []
+        return [(v.axis, v.message) for v in self.motion_guard.check_jog_moves(moves, tool=tool)]
+
+    def run_manual_cut(self, move, values: CutValues, tool=None) -> bool:
+        """One simultaneous G91 G1 move (decision 4). Readiness gate and guard first; the spindle is
+        switched on automatically when the controller runs it, otherwise Check spindle asks first."""
+        result = self.readiness("console_motion")
+        if not result.allowed:
+            self._refuse(result, "Manual cut")
+            return False
+        moves = {axis: value for axis, value in zip("XYZ", move) if abs(value) > 1e-9}
+        if not moves:
+            return False
+        violations = self.motion_guard.check_jog_moves(moves, tool=tool)
+        if not self.motion_guard.report(violations, "Manual cut"):
+            return False
+        machine = self.current_machine
+        traits = self.machine_traits()
+        controlled = bool(getattr(machine, "spindle_controlled", True))
+        spindle_line = self.spindle_on_line(values.rpm) if "spindle" in traits and controlled and values.rpm > 0 else ""
+        spinup = float(getattr(machine, "spindle_spinup_s", 2.0) or 0.0) if spindle_line else 0.0
+        lines = cut_lines(tuple(move), values, spindle_line, spinup)
+        if "spindle" in traits and not controlled:
+            answer = QMessageBox.question(
+                self, "Check spindle",
+                f"Is the spindle running at {values.rpm} rpm?\n\nSwitch it on by hand now if not. "
+                "The cut is sent only after you confirm:\n\n" + "\n".join(lines),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        else:
+            note = "" if "spindle" in traits else "\n\nThe laser beam stays off for a manual move."
+            answer = QMessageBox.question(
+                self, "Manual cut", "Send this cut to the controller?\n\n" + "\n".join(lines) + note,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        for line in lines:
+            self._send_machine_line(line)
+            self._expect_ok(line)
+        for axis, value in moves.items():
+            self._record_relative_move(axis, value)
+        self.terminal_core.log("info", "Manual cut sent: " + " | ".join(lines))
+        return True
+
+    def _homing_finished(self) -> None:
+        """A homing cycle ended (Idle after $H's ok): the position is verified, and each axis's two
+        ends are measured from where it homed (v4 Block 2), replacing the profile's guess."""
+        self.terminal_core.log("info", "Homing finished; machine position verified.")
+        machine = getattr(self, "current_machine", None)
+        status = self.grbl_status
+        if machine is None or status is None or not status.machine_position:
+            return
+        home = dict(zip("XYZ", (float(v) for v in status.machine_position[:3])))
+        ends = ends_from_homing(home, self.grbl_settings, machine.travel_mm)
+        for line in machine.apply_measured_ends(ends):
+            self.terminal_core.log("info", line)
+        if ends and hasattr(self, "axis_ends_label"):
+            self.axis_ends_label.setText("Axis ends (from homing): " + "; ".join(
+                f"{a} {lo:.1f} to {hi:.1f}" for a, (lo, hi, _side) in ends.items()))
+            self.axis_ends_label.setVisible(True)
+        try:
+            self.machine_store.save(machine)
+        except Exception as error:  # the ends still apply for this session
+            self.terminal_core.log("warning", f"Could not save the measured axis ends: {error}")
 
     def _set_position_verified(self, checked: bool) -> None:
         if not checked:
@@ -5459,8 +5806,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._kill_was_verified = bool(self.position_verified)
         self._kill_manual_spindle = bool(
             getattr(self, "manual_spindle_box", None) is not None and self.manual_spindle_box.isChecked()
-            or getattr(self, "manual_cut_spindle_running_box", None) is not None
-            and self.manual_cut_spindle_running_box.isChecked()
+            or not bool(getattr(getattr(self, "current_machine", None), "spindle_controlled", True))  # v4 Block 6
         )
         self._kill_mpos_z = None
         self._kill_stage = "hold"
@@ -5577,19 +5923,139 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 return
         else:
             notes.append("position unverified: Z retracted without a travel check")
-        controller.jog("Z", distance, KILL_Z_FEED_MM_MIN)
+        controller.jog("Z", distance, self._kill_retract_feed())
         self._record_relative_move("Z", distance)
-        self._console_log(f"> KILL: $J=G91 G21 Z{distance:.3f} F{KILL_Z_FEED_MM_MIN:.0f}")
+        self._console_log(f"> KILL: $J=G91 G21 Z{distance:.3f} F{self._kill_retract_feed():.0f}")
         self._kill_summary = f"X/Y stopped; Z retracted {distance:.1f} mm; " + "; ".join(notes) + "."
         self._kill_stage = "retract_wait"
         self._kill_stage_started = time.monotonic()
-        self._kill_deadline = time.monotonic() + distance / KILL_Z_FEED_MM_MIN * 60.0 + 3.0
+        self._kill_deadline = time.monotonic() + distance / self._kill_retract_feed() * 60.0 + 3.0
         QTimer.singleShot(KILL_POLL_MS, self._kill_step)
 
-    def _start_spindle(self) -> None:
-        if self.grbl_status is None or self.grbl_status.state.casefold() != "idle":
+    def _update_spindle_controls(self, connected: bool, identified: bool) -> None:
+        """v4 Block 6: overrides need an identified controller; Off works whenever connected; the
+        direction choice only where reverse is allowed; the live spindle state from the status report."""
+        if not hasattr(self, "spindle_group"):
             return
-        self._send_machine_line(f"M3 S{self.spindle_rpm.value()}")
+        machine = getattr(self, "current_machine", None)
+        for button in (self.spindle_override_down, self.spindle_override_reset, self.spindle_override_up):
+            button.setEnabled(bool(connected and identified))
+        self.spindle_stop_button.setEnabled(bool(connected) and not self._program_running())
+        self.stop_program_button.setEnabled(self._program_running())
+        reverse = bool(getattr(machine, "spindle_reverse", False))
+        self.spindle_direction.setEnabled(reverse)
+        if not reverse:
+            self.spindle_direction.setCurrentIndex(0)
+        low, high = self.spindle_rpm_limits()
+        self.spindle_rpm.setRange(max(1, low), max(1, high))
+        laser = "laser" in self.machine_traits()
+        self.spindle_group.setTitle("Laser" if laser else "Spindle")
+        self.laser_test_button.setEnabled(bool(connected and identified))
+        status = self.grbl_status
+        rpm = getattr(status, "spindle_rpm", None) if status is not None else None
+        if not connected:
+            self.spindle_state_label.setText("Spindle off")
+        elif rpm:
+            self.spindle_state_label.setText(f"Running {rpm:.0f} rpm")
+        else:
+            self.spindle_state_label.setText("Spindle off")
+
+    def _spindle_kind(self) -> str:
+        """How preflight checks the spindle: "laser", "spindle" (controller-switched), "manual" or ""."""
+        traits = self.machine_traits()
+        if "laser" in traits:
+            return "laser"
+        if "spindle" not in traits:
+            return ""
+        machine = getattr(self, "current_machine", None)
+        return "spindle" if bool(getattr(machine, "spindle_controlled", True)) else "manual"
+
+    def preflight_spindle_test(self) -> bool:
+        """Preflight spindle test (v4 Block 6): asks, runs the spindle slowly for 3 s, stops it. Lasers
+        use the gated test fire. Needs a verified position, like the preflight jogs."""
+        result = self.readiness("preflight_jog")
+        if not result.allowed:
+            self._refuse(result, "Spindle test")
+            return False
+        dialog = getattr(self, "_preflight_dialog", None)
+        if self._spindle_kind() == "laser":
+            if self.test_fire():
+                if dialog is not None and _alive(dialog):
+                    dialog.spindle_test_done()
+                return True
+            return False
+        low, high = self.spindle_rpm_limits()
+        rpm = low if low > 0 else max(1, int(high * 0.25))
+        answer = QMessageBox.question(
+            self, "Spindle test",
+            f"The spindle will run at {rpm} rpm for {SPINDLE_TEST_S:g} s, then stop.\n\n"
+            "Keep hands and loose items away from the tool. Start the test?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        line = self.spindle_on_line(rpm)
+        self._send_machine_line(line)
+        self._expect_ok(line)
+        self._spindle_test_running = True
+        QTimer.singleShot(int(SPINDLE_TEST_S * 1000), self, self.finish_spindle_test)
+        return True
+
+    def finish_spindle_test(self) -> None:
+        if not getattr(self, "_spindle_test_running", False):
+            return
+        self._spindle_test_running = False
+        if self.grbl_controller is not None:
+            self._send_machine_line("M5")
+        dialog = getattr(self, "_preflight_dialog", None)
+        if dialog is not None and _alive(dialog):
+            dialog.spindle_test_done()
+        self.terminal_core.log("info", "Spindle test finished: spindle stopped.")
+
+    def spindle_rpm_limits(self) -> tuple[int, int]:
+        """(min, max) rpm: the machine profile's range, narrowed by the controller's $31 / $30."""
+        machine = getattr(self, "current_machine", None)
+        low = int(getattr(machine, "spindle_min_rpm", 0) or 0)
+        high = int(getattr(machine, "spindle_max_rpm", 24000) or 24000)
+        settings = getattr(self, "grbl_settings", {}) or {}
+        if settings.get(30):
+            high = min(high, int(settings[30]))
+        if settings.get(31):
+            low = max(low, int(settings[31]))
+        return low, max(low, high)
+
+    def spindle_on_line(self, rpm: float, reverse: bool = False) -> str:
+        low, high = self.spindle_rpm_limits()
+        rpm = int(min(max(rpm, low), high))
+        machine = getattr(self, "current_machine", None)
+        code = "M4" if reverse and bool(getattr(machine, "spindle_reverse", False)) else "M3"
+        return f"{code} S{rpm}"
+
+    def _start_spindle(self) -> bool:
+        """Spindle On (v4 Block 6): through the readiness gate; rpm clamped to the machine's range."""
+        result = self.readiness("spindle")
+        if not result.allowed:
+            self._refuse(result, "Spindle on")
+            return False
+        line = self.spindle_on_line(self.spindle_rpm.value(), self.spindle_direction.currentIndex() == 1)
+        self._send_machine_line(line)
+        self._expect_ok(line)
+        return True
+
+    def _stop_spindle(self) -> bool:
+        """Spindle Off: always allowed while connected, except during a program (use Feed hold or KILL)."""
+        if self.grbl_controller is None:
+            return False
+        if self._program_running():
+            self._refuse(readiness_rules.Readiness(False, "A program is running.", "Feed hold or KILL"), "Spindle off")
+            return False
+        self._send_machine_line("M5")
+        return True
+
+    def _spindle_override(self, code: bytes, description: str) -> None:
+        if self.grbl_controller is None or self.grbl_capabilities is None:
+            return
+        self._send_realtime(code, description)
 
     def _show_key_bindings(self) -> None:
         dialog = QDialog(self)
@@ -5832,8 +6298,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         layout = QHBoxLayout(header)
         layout.setContentsMargins(18, 12, 18, 12)
         brand = QLabel("BasiCAM CNC")
+        _shrinkable(brand)
         brand.setObjectName("brand")
         subtitle = QLabel("PART SETUP  /  TOOL PLANNING")
+        _shrinkable(subtitle)
         subtitle.setObjectName("eyebrow")
         brand_col = QVBoxLayout()
         brand_col.setSpacing(2)
@@ -5841,18 +6309,35 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         brand_col.addWidget(subtitle)
         layout.addLayout(brand_col)
         layout.addStretch(1)
+        # v4 Block 8: Design | Machine mode switch
+        self.mode_buttons: dict[str, QPushButton] = {}
+        self.mode_group = QButtonGroup(header)
+        self.mode_group.setExclusive(True)
+        for mode, text, tip in (("design", "Design", "Parts, sketches, operations and setups."),
+                                ("machine", "Machine", "Run the machine: controls, console, preview and manual cuts.")):
+            button = QPushButton(text)
+            button.setObjectName(f"{mode}ModeButton")
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _c=False, m=mode: self.set_ui_mode(m))
+            self.mode_group.addButton(button)
+            layout.addWidget(button)
+            self.mode_buttons[mode] = button
+        self.mode_buttons["design"].setChecked(True)
+        layout.addSpacing(12)
         # Connection state is still tracked here but no longer shown; the Machine dock has it.
         self.machine_badge = QLabel("")
         self.machine_badge.hide()
         self.machine_state_indicator = QLabel("Disconnected / simulation only")
         self.machine_state_indicator.setObjectName("machineStateIndicator")
+        _shrinkable(self.machine_state_indicator)
         self.machine_state_indicator.setToolTip("Machine connection state; open Window > Machine & Console for details.")
         layout.addWidget(self.machine_state_indicator)
         layout.addSpacing(12)
-        open_button = QPushButton("Open part")
-        open_button.setObjectName("primaryButton")
-        open_button.clicked.connect(self.open_part)
-        layout.addWidget(open_button)
+        self.open_part_button = QPushButton("Open part")
+        self.open_part_button.setObjectName("primaryButton")
+        self.open_part_button.clicked.connect(self.open_part)
+        layout.addWidget(self.open_part_button)
         tools_button = QPushButton("Tool inventory")
         tools_button.clicked.connect(self.open_tool_library)
         layout.addWidget(tools_button)
@@ -5861,7 +6346,25 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             lambda: QDesktopServices.openUrl(QUrl("https://paypal.me/sharxbyte"))
         )
         layout.addWidget(donate_button)
+        # v4 Block 7: light / dark switch, top right (shows the mode it switches to)
+        self.theme_toggle = QPushButton()
+        self.theme_toggle.setObjectName("themeToggle")
+        self.theme_toggle.setCheckable(True)
+        self.theme_toggle.setChecked(theme_mode(self.settings) == "light")
+        self.theme_toggle.toggled.connect(self._set_light_mode)
+        self._update_theme_toggle_text()
+        layout.addWidget(self.theme_toggle)
         return header
+
+    def _update_theme_toggle_text(self) -> None:
+        light = self.theme_toggle.isChecked()
+        self.theme_toggle.setText("☾ Dark" if light else "☀ Light")
+        self.theme_toggle.setToolTip("Switch to the dark theme." if light else "Switch to the light theme.")
+
+    def _set_light_mode(self, light: bool) -> None:
+        self.settings.setValue("view/theme", "light" if light else "dark")
+        self._update_theme_toggle_text()
+        self._apply_theme()
 
     def _build_project_panel(self) -> QWidget:
         panel = self._panel()
@@ -5911,17 +6414,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.stock_kind_label.setObjectName("mutedText")
         self.stock_kind_label.setWordWrap(True)
         layout.addWidget(self.stock_kind_label)
-        stock_actions = QHBoxLayout()
+        stock_actions = QGridLayout()  # two rows, so the panel stays narrow (v4 Block 11)
         create_stock = QPushButton("Create box")
         create_stock.clicked.connect(self.create_stock_box)
-        stock_actions.addWidget(create_stock)
+        stock_actions.addWidget(create_stock, 0, 0)
         define_stock = QPushButton("Stock...")
         define_stock.setToolTip("Define the stock type and size: block, sheet, plate, bar or tube.")
         define_stock.clicked.connect(self.define_stock)
-        stock_actions.addWidget(define_stock)
+        stock_actions.addWidget(define_stock, 0, 1)
         import_stock = QPushButton("Import billet")
         import_stock.clicked.connect(self.open_stock)
-        stock_actions.addWidget(import_stock)
+        stock_actions.addWidget(import_stock, 1, 0, 1, 2)
         layout.addLayout(stock_actions)
         self.stock_status = QLabel("No stock geometry")
         self.stock_status.setObjectName("mutedText")
@@ -5949,10 +6452,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         fit_button.clicked.connect(self._fit_view)
         toolbar_layout.addWidget(fit_button)
         self.view_combo = QComboBox()
+        _shrinkable_combo(self.view_combo)
         self.view_combo.addItems(["Isometric", "Front", "Back", "Left", "Right", "Top", "Bottom"])
         self.view_combo.currentTextChanged.connect(self.set_standard_view)
         toolbar_layout.addWidget(self.view_combo)
         self.display_mode = QComboBox()
+        _shrinkable_combo(self.display_mode)
         self.display_mode.addItems(
             list(DISPLAY_MODES)
         )
@@ -5974,7 +6479,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         )
         self.through_toggle.setEnabled(False)
         toolbar_layout.addWidget(self.through_toggle)
-        layout.addWidget(toolbar)
+        layout.addWidget(self._hscroll(toolbar))  # scrolls sideways instead of widening the window (v4 Block 11)
 
         self.plotter = QtInteractor(panel)
         self.plotter.set_background(theme_color("viewport_bg"))
@@ -6015,6 +6520,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         footer_layout.addWidget(self.measure_button)
         self.measure_result = QLabel("Select Measure, then pick two points")
         self.measure_result.setObjectName("mutedText")
+        self.measure_result.setWordWrap(True)
+        _shrinkable(self.measure_result)
         footer_layout.addWidget(self.measure_result, 1)
         footer_layout.addWidget(QLabel("Display"))
         self.display_button = QPushButton("mm")
@@ -6046,6 +6553,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         area.setWidget(widget)
         return area
 
+    @staticmethod
+    def _hscroll(widget: QWidget) -> QScrollArea:
+        """A one-row bar that scrolls sideways when the window is narrow."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(widget)
+        area.setFixedHeight(widget.sizeHint().height() + area.horizontalScrollBar().sizeHint().height())
+        return area
+
     def _install_workflow_tabs(self) -> None:
         tabs = self.cam_tabs
         tabs.insertTab(0, self._scroll_wrap(self._build_sketch_tab()), "Sketch")
@@ -6054,8 +6572,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         tabs.insertTab(3, self._build_notes_tab(), "Notes")
         tabs.insertTab(5, self._scroll_wrap(self._build_preview_gcode_tab()), "Preview & G-code")
         tabs.insertTab(1, self._scroll_wrap(self._build_position_tab()), "Position")
+        # v4 Block 11: every workflow page scrolls, so none sets the window's minimum size (wrapped
+        # here, after the pages were built and extended)
+        for index in range(tabs.count()):
+            page = tabs.widget(index)
+            if not isinstance(page, QScrollArea):
+                title = tabs.tabText(index)
+                tabs.removeTab(index)
+                tabs.insertTab(index, self._scroll_wrap(page), title)
         tabs.setCurrentIndex(0)
-        self.cam_tabs_dock.setMinimumWidth(380)
+        self.cam_tabs_dock.setMinimumWidth(320)
         self.resizeDocks([self.cam_tabs_dock], [430], Qt.Orientation.Horizontal)
         self._refresh_notes_list()
         self._update_sketch_tab_state(False)
@@ -6729,7 +7255,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         layout.addWidget(rot_box)
 
         row = QHBoxLayout()
-        preview = QPushButton("Preview")
+        preview = QPushButton("Preview move")
         preview.setToolTip("Show the result as a ghost before applying.")
         preview.clicked.connect(lambda: self._position_preview(self._position_matrix()))
         apply_btn = QPushButton("Apply")
@@ -6776,7 +7302,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.align_flip.setToolTip("Point the aligned face the other way.")
         align_form.addRow("", self.align_flip)
         align_row = QHBoxLayout()
-        align_preview = QPushButton("Preview")
+        align_preview = QPushButton("Preview alignment")
         align_preview.clicked.connect(lambda: self._position_preview(self._alignment_matrix()))
         align_apply = QPushButton("Align")
         align_apply.setToolTip("Apply the alignment as one undoable move.")
@@ -8296,6 +8822,36 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._refresh_scene(reset_camera=False)
         self.statusBar().showMessage(f"{label}: {part.name}", 3000)
 
+    def zero_work_axes(self, axes: str = "XYZ") -> None:
+        """Set work zero on some axes at the current position (G10 L20 P1); the others keep theirs."""
+        axes = "".join(a for a in "XYZ" if a in axes.upper())
+        if not axes:
+            return
+        if axes == "XYZ":
+            self._set_work_zero_reference()
+            return
+        current = list(self.zero_reference_mpos or (0.0, 0.0, 0.0))
+        if self.grbl_status and self.grbl_status.machine_position:
+            for axis in axes:
+                index = "XYZ".index(axis)
+                current[index] = float(self.grbl_status.machine_position[index])
+                self.tracked_work_pos[index] = 0.0
+        self.zero_reference_mpos = tuple(current)
+        self.work_origin_set = True
+        if self.grbl_controller is not None:
+            self._send_machine_line("G10 L20 P1 " + " ".join(f"{axis}0" for axis in axes))
+        self._update_dro_readout()
+
+    def run_current_program(self) -> bool:
+        """Program row: post the project's operations and stream them through the guarded path."""
+        if not self.operations:
+            self.statusBar().showMessage("There are no operations to run.", 4000)
+            return False
+        prepared = self._prepare_gcode()
+        if not prepared or not prepared[0]:
+            return False
+        return bool(self.start_program_stream(prepared[0].splitlines(), "Run program"))
+
     def _set_work_zero_reference(self) -> None:
         if self.grbl_status and self.grbl_status.machine_position:
             self.zero_reference_mpos = tuple(float(v) for v in self.grbl_status.machine_position)
@@ -8327,36 +8883,6 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if hasattr(self, "jog_pad"):
             self.jog_pad.set_position(f"X {dx:+.3f}  Y {dy:+.3f}  Z {dz:+.3f} mm ({source})")
 
-    def _execute_manual_cut(self) -> None:
-        if self.grbl_controller is None or not self.position_verified:
-            self.statusBar().showMessage("Connect, verify position, and set zero before running a manual cut.", 5000)
-            return
-        axis_dir = self.manual_cut_dir.currentText()
-        axis = axis_dir[0]
-        sign = 1.0 if axis_dir.endswith("+") else -1.0
-        delta = sign * float(self.manual_cut_distance.value())
-        feed = float(self.manual_cut_feed.value())
-        rpm = int(self.manual_cut_rpm.value())
-        manual_spindle = self.manual_cut_spindle_running_box.isChecked()
-
-        cmds: list[str] = []
-        if not manual_spindle and rpm > 0:
-            cmds.append(f"M3 S{rpm}")
-        cmds.append("G91")
-        cmds.append(f"G1 {axis}{delta:.3f} F{feed:.1f}")
-        cmds.append("G90")
-
-        confirm = QMessageBox.question(
-            self,
-            "Confirm Manual Cut",
-            "Send the following manual cut commands to the controller?\n\n" + "\n".join(cmds),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if confirm == QMessageBox.StandardButton.Yes:
-            for line in cmds:
-                self._send_machine_line(line)
-            self._record_relative_move(axis, delta)
     def closeEvent(self, event) -> None:
         self.save_window_layout()
         app = QApplication.instance()
@@ -8368,6 +8894,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def save_window_layout(self) -> None:
         """Docks and toolbars, plus the un-maximised size, for the next start."""
         self.settings.setValue("window/state", self.saveState())
+        self.settings.setValue(f"window/state_{getattr(self, 'ui_mode', 'design')}", self.saveState())
         normal = self.normalGeometry()
         if normal.isValid():
             self.settings.setValue("window/normal", [normal.x(), normal.y(), normal.width(), normal.height()])
@@ -8393,7 +8920,24 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def show_main_window(self) -> None:
         """Start-up: maximised (title bar and taskbar stay usable), with the saved layout."""
         self.restore_window_layout()
+        self.set_ui_mode(str(self.settings.value("ui/mode", "design") or "design"))  # v4 Block 8
         self.showMaximized()
+        QTimer.singleShot(0, self, self.keep_inside_work_area)  # v4 Block 11
+
+    def keep_inside_work_area(self) -> bool:
+        """The frame never reaches under the taskbar: if it extends past the screen's work area (for
+        example a minimum size the screen cannot hold), fall back to a normal window fitted to it.
+        Returns True when it had to refit."""
+        from basicam.window_fit import available_rect
+
+        area = available_rect(self)
+        frame = self.frameGeometry()
+        if area.contains(frame) or (frame.width() <= 0 or frame.height() <= 0):
+            return False
+        if self.isMaximized():
+            self.showNormal()
+        fit_to_screen(self, (area.width(), area.height()))
+        return True
     def _scene_extent(self) -> float:
         extent = 0.0
         for part in self.parts:
@@ -8414,6 +8958,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _apply_theme(self) -> None:
         activate_theme(self.settings)
         self.setStyleSheet(self._stylesheet())
+        if hasattr(self, "main_kill_button"):
+            self.main_kill_button.fit_to_host()  # restyles with the active palette
+        if hasattr(self, "manual_cut_tab"):
+            self.manual_cut_tab.set_error_color(theme_color("error"))
         if hasattr(self, "terminal_core"):
             self._sync_terminal_colors()
         self.plotter.set_background(theme_color("viewport_bg"))
@@ -8432,8 +8980,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         from basicam import terminal as terminal_module
 
         terminal_module.LEVEL_COLORS.update(
-            {"warning": theme_color("warning"), "error": theme_color("error"), "info": theme_color("text")}
+            {"warning": theme_color("warning"), "error": theme_color("error"), "info": theme_color("text"),
+             "command": theme_color("terminal_command"), "response": theme_color("terminal_response")}
         )
+        from basicam import gcode_viewer
+
+        gcode_viewer.apply_theme_colors()
 
     def _add_origin_axes(self, axis_lengths=None) -> None:
         base = max(self._scene_extent() * 0.4, 25.0)
@@ -9995,7 +10547,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         color = getattr(row, "base_color", "#68b5e8")
         row.setStyleSheet(
             f"margin-left: 14px; border-left: {5 if selected else 3}px solid {color};"
-            + (" background: #2a3638;" if selected else "")
+            + (f" background: {theme_color('selected_row')};" if selected else "")
         )
 
     def _select_operation_row(self, setup_idx: int, op_idx: int) -> None:
@@ -12217,12 +12769,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             QMenu {{ background: {COLORS['panel']}; border: 1px solid {COLORS['line']}; }}
             QMenu::item {{ padding: 7px 22px; }}
             QMenu::item:selected {{ background: {COLORS['panel_alt']}; }}
-            #header {{ background: #192123; border-bottom: 1px solid {COLORS['line']}; }}
+            #header {{ background: {COLORS['header']}; border-bottom: 1px solid {COLORS['line']}; }}
             #brand {{ font-size: 20px; font-weight: 700; }}
             #eyebrow, #sectionLabel {{ color: {COLORS['muted']}; font-size: 10px;
                                        font-weight: 700; letter-spacing: 1px; }}
             #sectionLabel {{ padding-top: 5px; }}
-            #safeBadge {{ color: {COLORS['accent']}; border: 1px solid #53633a;
+            #safeBadge {{ color: {COLORS['accent']}; border: 1px solid {COLORS['badge_line']};
                           padding: 6px 9px; font-size: 11px; font-weight: 700; }}
             #sidePanel {{ background: {COLORS['panel']}; }}
             #subToolbar, #viewFooter {{ background: {COLORS['panel']};
@@ -12235,7 +12787,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                                border-bottom: 1px solid {COLORS['line']}; }}
             #readinessMissing {{ color: {COLORS['warning']}; padding: 7px 4px;
                                  border-bottom: 1px solid {COLORS['line']}; }}
-            QTextEdit {{ background: #141b1d; border: 1px solid {COLORS['line']};
+            QTextEdit {{ background: {COLORS['input']}; border: 1px solid {COLORS['line']};
                          padding: 6px; }}
             #partRow {{ background: {COLORS['panel_alt']}; padding: 8px; }}
             #operationRow {{ background: {COLORS['panel_alt']};
@@ -12245,12 +12797,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             QPushButton {{ background: {COLORS['panel_alt']}; border: 1px solid {COLORS['line']};
                            padding: 7px 9px; min-height: 19px; }}
             QPushButton:hover {{ border-color: {COLORS['accent']}; }}
-            QPushButton:disabled {{ color: #687370; border-color: #30393b; }}
-            QPushButton#primaryButton {{ background: {COLORS['accent']}; color: #172019;
+            QPushButton:disabled {{ color: {COLORS['disabled_text']}; border-color: {COLORS['disabled_line']}; }}
+            QPushButton#primaryButton {{ background: {COLORS['accent']}; color: {COLORS['on_accent']};
                                          border: 0; font-weight: 700; }}
-            QPushButton#primaryButton:hover {{ background: #d3eb75; }}
-            QPushButton:checked {{ background: {COLORS['accent']}; color: #172019; }}
-            QComboBox, QDoubleSpinBox, QSpinBox {{ background: #141b1d;
+            QPushButton#primaryButton:hover {{ background: {COLORS['accent_hover']}; }}
+            QPushButton:checked {{ background: {COLORS['accent']}; color: {COLORS['on_accent']}; }}
+            QComboBox, QDoubleSpinBox, QSpinBox {{ background: {COLORS['input']};
                 border: 1px solid {COLORS['line']}; padding: 5px; min-height: 21px; }}
             QComboBox::drop-down {{ border: 0; width: 18px; }}
             QSplitter::handle {{ background: {COLORS['background']}; width: 2px; }}

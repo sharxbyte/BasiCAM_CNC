@@ -1,9 +1,9 @@
 """Central colour table.
 
-Rule: red is reserved for the `error` token. No other default colour (faces,
+Rule: red is reserved for the `error`, `keepout` and `kill` tokens. No other default colour (faces,
 setup palette, highlights, toolpaths, axes) is in the red hue range.
 `color(name)` returns the active colour; `activate(settings)` applies the
-colour-blind palette and user overrides.
+light or dark palette (`view/theme`, v4 Block 7), the colour-blind palette and user overrides.
 """
 
 from __future__ import annotations
@@ -43,10 +43,88 @@ TOKENS: dict[str, str] = {
     "warning": "#f2c94c",
     "error": "#ff4d4d",
     "keepout": "#ff4d4d",  # jaws, chuck faces, clamps: no-go geometry (red by request)
+    "kill": "#d62828",  # the KILL button: the same red in every palette (v4 Block 3)
     # sketch states
     "sketch_defined": "#e4e9e5",
     "sketch_underdefined": "#f2c94c",
+    # v4 Block 7: chrome that was hard-coded in the style sheet, editors and terminal
+    "header": "#192123",
+    "input": "#141b1d",
+    "disabled_text": "#687370",
+    "disabled_line": "#30393b",
+    "on_accent": "#172019",
+    "accent_hover": "#d3eb75",
+    "badge_line": "#53633a",
+    "selected_row": "#2a3638",
+    "gutter": "#1c2426",
+    "code_g": "#7fb7ff",
+    "code_m": "#c58be8",
+    "code_feed": "#e89f54",
+    "code_tool": "#5ad2b0",
+    "code_mark": "#2a3a20",
+    "terminal_command": "#7fb7ff",
+    "terminal_response": "#9fd8a8",
 }
+
+# v4 Block 7: the light palette (same token names). Red only for error, keepout and kill.
+LIGHT_TOKENS: dict[str, str] = {
+    "background": "#f3f5f2",
+    "panel": "#ffffff",
+    "panel_alt": "#e8ece7",
+    "line": "#c3cbc6",
+    "text": "#1c2422",
+    "muted": "#5d6966",
+    "accent": "#5a7a0f",
+    "viewport_bg": "#eef1ee",
+    "face": "#9aa3a6",
+    "edge": "#4f5a5d",
+    "edge_hidden": "#a8b1b3",
+    "highlight": "#0a7fbf",
+    "selection": "#5a7a0f",
+    "grid": "#c9d1cd",
+    "grid_label": "#6b7775",
+    "origin": "#1c2422",
+    "axis_x": "#d9730d",
+    "axis_y": "#2f8f3e",
+    "axis_z": "#2f6fd6",
+    "toolpath_cut": "#e07b00",
+    "toolpath_rapid": "#7b4fd6",
+    "sim_marker": "#038a6b",
+    "tool": "#5a7a0f",
+    "reference": "#7c8a8e",
+    "ok": "#2f8f3e",
+    "warning": "#a87b00",
+    "error": "#d63333",
+    "keepout": "#d63333",
+    "kill": "#d62828",
+    "sketch_defined": "#1c2422",
+    "sketch_underdefined": "#a87b00",
+    "header": "#e4e9e3",
+    "input": "#ffffff",
+    "disabled_text": "#9aa4a1",
+    "disabled_line": "#d3d9d5",
+    "on_accent": "#ffffff",
+    "accent_hover": "#6e9314",
+    "badge_line": "#8aa35a",
+    "selected_row": "#dfe8d6",
+    "gutter": "#e8ece7",
+    "code_g": "#1f5fbf",
+    "code_m": "#7b3fa8",
+    "code_feed": "#b35c00",
+    "code_tool": "#0b7f66",
+    "code_mark": "#dcebc6",
+    "terminal_command": "#1f5fbf",
+    "terminal_response": "#2f7a3e",
+}
+# Colour-blind light variant: Okabe-Ito, with the yellow replaced where it would vanish on white.
+COLORBLIND_LIGHT_TOKENS: dict[str, str] = {
+    "selection": "#0072B2",
+    "warning": "#8a6d00",
+    "sketch_underdefined": "#8a6d00",
+    "accent": "#0072B2",
+    "accent_hover": "#1683c4",
+}
+THEMES = ("dark", "light")
 
 COLORBLIND_TOKENS: dict[str, str] = {
     # Okabe-Ito palette
@@ -70,7 +148,7 @@ COLORBLIND_TOKENS: dict[str, str] = {
 SETUP_PALETTE_DEFAULT: tuple[str, ...] = ("#c2df54", "#68b5e8", "#e89f54", "#c58be8", "#5ad2b0", "#d6b58a")
 SETUP_PALETTE_COLORBLIND: tuple[str, ...] = ("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#CC79A7")
 
-ERROR_TOKENS = frozenset({"error", "keepout"})  # the only tokens that may be red (errors, keep-out geometry)
+ERROR_TOKENS = frozenset({"error", "keepout", "kill"})  # the only tokens that may be red (errors, keep-outs, KILL)
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 ACTIVE: dict[str, str] = dict(TOKENS)
@@ -86,10 +164,18 @@ def is_red(hex_color: str) -> bool:
     return (hue <= 15.0 or hue >= 340.0) and s >= 0.35 and v >= 0.35
 
 
-def colorblind_variant(tokens: dict[str, str] | None = None) -> dict[str, str]:
-    result = dict(tokens or TOKENS)
+def colorblind_variant(tokens: dict[str, str] | None = None, mode: str = "dark") -> dict[str, str]:
+    result = dict(tokens or (LIGHT_TOKENS if mode == "light" else TOKENS))
     result.update(COLORBLIND_TOKENS)
+    if mode == "light":
+        result.update(COLORBLIND_LIGHT_TOKENS)
     return result
+
+
+def theme_mode(settings=None) -> str:
+    """'dark' (default) or 'light' (v4 Block 7, settings key view/theme)."""
+    value = str(settings.value("view/theme", "dark") if settings is not None else "dark").strip().lower()
+    return value if value in THEMES else "dark"
 
 
 def load_overrides(settings) -> dict[str, str]:
@@ -108,17 +194,20 @@ def load_overrides(settings) -> dict[str, str]:
     return overrides
 
 
-def palette(settings=None, colorblind: bool | None = None) -> dict[str, str]:
+def palette(settings=None, colorblind: bool | None = None, mode: str | None = None) -> dict[str, str]:
     if colorblind is None:
         colorblind = bool(settings is not None and _as_bool(settings.value("view/colorblind_axes", False)))
-    base = colorblind_variant() if colorblind else dict(TOKENS)
-    base.update(load_overrides(settings))
+    mode = mode or theme_mode(settings)
+    base_tokens = LIGHT_TOKENS if mode == "light" else TOKENS
+    base = colorblind_variant(base_tokens, mode) if colorblind else dict(base_tokens)
+    if mode == "dark":
+        base.update(load_overrides(settings))  # colour overrides are made against the dark palette
     return base
 
 
-def activate(settings=None, colorblind: bool | None = None) -> dict[str, str]:
+def activate(settings=None, colorblind: bool | None = None, mode: str | None = None) -> dict[str, str]:
     ACTIVE.clear()
-    ACTIVE.update(palette(settings, colorblind))
+    ACTIVE.update(palette(settings, colorblind, mode))
     if colorblind is None:
         colorblind = bool(settings is not None and _as_bool(settings.value("view/colorblind_axes", False)))
     ACTIVE_SETUP_PALETTE[:] = list(SETUP_PALETTE_COLORBLIND if colorblind else SETUP_PALETTE_DEFAULT)
@@ -154,6 +243,8 @@ def _sync_legacy() -> None:
             "warning": ACTIVE["warning"],
             "red": ACTIVE["error"],
             "error": ACTIVE["error"],
+            **{key: ACTIVE[key] for key in ("header", "input", "disabled_text", "disabled_line", "on_accent",
+                                            "accent_hover", "badge_line", "selected_row")},
         }
     )
 

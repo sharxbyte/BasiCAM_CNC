@@ -9,6 +9,7 @@ proven to work. BasiCAM never turns the hard limits off.
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QGridLayout,
@@ -65,7 +66,7 @@ class LimitSwitchTestDialog(QDialog):
     """``send_setting(line)`` writes a setting to the controller (the main window's guarded path)."""
 
     def __init__(self, parent=None, axes: str = "XYZ", settings: dict | None = None, firmware: str = "grbl",
-                 send_setting=None, allow_invert: bool = True) -> None:
+                 send_setting=None, allow_invert: bool = True, kill=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Limit-switch test")
         self.setObjectName("limitSwitchTest")
@@ -109,6 +110,12 @@ class LimitSwitchTestDialog(QDialog):
         row.addWidget(close)
         for button in (self.invert_button, restart, close):
             button.setAutoDefault(False)
+        self.kill_button = None
+        if kill is not None:  # v4 Block 3: this window's one KILL, at its bottom right
+            from basicam.kill_button import KillButton
+
+            self.kill_button = KillButton(kill, host=self)
+            row.addWidget(self.kill_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(row)
 
     def restart(self) -> None:
