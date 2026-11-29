@@ -345,6 +345,7 @@ def run(fire: bool = False) -> list[tuple[str, str]]:
                         window.set_ui_mode(mode)
                         found += [(kind, f"[{mode} mode] {detail}") for kind, detail in screen_duplicates(window)]
                     window.set_ui_mode("design")
+                    found += setup_mode_checks(window)  # v5 Block 4
                     if kw is None:  # v4 Block 12: the light theme too
                         window.theme_toggle.setChecked(True)
                         found += [(kind, f"[light] {detail}") for kind, detail in static_checks(window)]
@@ -365,6 +366,36 @@ def run(fire: bool = False) -> list[tuple[str, str]]:
                     window.close()
                     app.processEvents()
     return report
+
+
+def setup_mode_checks(window) -> list[tuple[str, str]]:
+    """v5 Block 4: Setup mode shows no KILL, no terminal and no machine command; with a job running in
+    the background it shows the KILL and the terminal (and still no machine command)."""
+    from basicam import ui_visibility
+
+    found: list[tuple[str, str]] = []
+
+    def machine_commands_visible() -> list[str]:
+        return [name for name, action in window.command_actions.items()
+                if action.isVisible() and ui_visibility.command_mode(name) == "machine"]
+
+    if not window.kill_dock.isHidden():
+        found.append(("setup-mode", "KILL is visible in Setup mode with no job running"))
+    if not window.terminal.isHidden():
+        found.append(("setup-mode", "the terminal is visible in Setup mode with no job running"))
+    for name in machine_commands_visible():
+        found.append(("setup-mode", f"machine command '{name}' is visible in Setup mode"))
+    window.background_job, window.program_running = True, True
+    try:
+        window._show_kill_and_terminal_for_mode()
+        if window.kill_dock.isHidden() or window.terminal.isHidden():
+            found.append(("setup-mode", "KILL / terminal hidden while a job runs in the background"))
+        for name in machine_commands_visible():
+            found.append(("setup-mode", f"machine command '{name}' is visible with a background job"))
+    finally:
+        window.background_job, window.program_running = False, False
+        window._show_kill_and_terminal_for_mode()
+    return found
 
 
 def main() -> int:

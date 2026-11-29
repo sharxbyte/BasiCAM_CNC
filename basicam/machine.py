@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import threading
 
 import serial
 from serial.tools import list_ports
@@ -17,9 +18,18 @@ class GrblStatus:
     spindle_rpm: float | None = None
     work_offset: tuple[float, float, float] | None = None  # WCO (sent only every few reports)
     axis_values: tuple[tuple[str, float], ...] = ()  # every MPos axis by name (X Y Z A B C U V)
+    line_number: int | None = None  # Ln: the N number of the block being executed (v5 Block 2)
+    accessories: str | None = None  # A: field ("S", "C", "F", "M"); None when the report had no Ov: field
 
     def axis(self, name: str) -> float | None:
         return dict(self.axis_values).get(name)
+
+    def spindle_off_confirmed(self) -> bool:
+        """True only when this report proves the spindle is off: it carries the override field (sent
+        every few reports) and no A:S / A:C, or it reports 0 rpm."""
+        if self.accessories is not None and not ({"S", "C"} & set(self.accessories)):
+            return True
+        return self.spindle_rpm is not None and self.spindle_rpm <= 0.0 and self.accessories is not None
 
 
 @dataclass(frozen=True)
@@ -90,6 +100,8 @@ def parse_grbl_status(line: str, axis_names: str = "XYZABC") -> GrblStatus | Non
     feed_rate = None
     spindle_rpm = None
     work_offset = None
+    line_number = None
+    accessories = None
     for field in fields[1:]:
         key, separator, value = field.partition(":")
         if not separator:
@@ -109,7 +121,15 @@ def parse_grbl_status(line: str, axis_names: str = "XYZABC") -> GrblStatus | Non
             if len(values) >= 2:
                 feed_rate = _parse_float(values[0])
                 spindle_rpm = _parse_float(values[1])
-    return GrblStatus(state, machine_position, work_position, pins, feed_rate, spindle_rpm, work_offset, axis_values)
+        elif key == "Ln":
+            number = _parse_float(value)
+            line_number = int(number) if number is not None else None
+        elif key == "Ov":
+            accessories = accessories if accessories is not None else ""
+        elif key == "A":
+            accessories = value
+    return GrblStatus(state, machine_position, work_position, pins, feed_rate, spindle_rpm, work_offset, axis_values,
+                      line_number, accessories)
 
 
 def parse_grbl_capabilities(lines: list[str]) -> GrblCapabilities | None:
@@ -132,6 +152,8 @@ class GrblController:
         )
         self._receive_buffer = bytearray()
         self._raw_pending = bytearray()  # bytes as received, for wrong-baud detection
+        # v5 Block 2: the program pump thread and the window share the port
+        self.lock = threading.RLock()
 
     @property
     def is_open(self) -> bool:
@@ -145,15 +167,18 @@ class GrblController:
             return
         if b"\n" in encoded or b"\r" in encoded:
             raise ValueError("Send one G-code or GRBL command at a time.")
-        self.port.write(encoded + b"\n")
+        with self.lock:
+            self.port.write(encoded + b"\n")
 
     def send_realtime(self, command: bytes) -> None:
         if not self.is_open:
             raise RuntimeError("The serial controller is not connected.")
         # 0x85 jog cancel; 0x99 / 0x9A / 0x9B spindle override 100 % / +10 % / -10 % (v4 Block 6)
-        if command not in {b"?", b"!", b"~", b"\x18", b"\x85", b"\x99", b"\x9a", b"\x9b"}:
+        # 0x9E toggles the spindle stop override during a feed hold (v5 Block 2 pause)
+        if command not in {b"?", b"!", b"~", b"\x18", b"\x85", b"\x99", b"\x9a", b"\x9b", b"\x9e"}:
             raise ValueError("Unsupported GRBL real-time command.")
-        self.port.write(command)
+        with self.lock:
+            self.port.write(command)
 
     def jog(self, axis: str, distance_mm: float, feed_mm_min: float, axes: str = "XYZ",
             max_distance: float = 25.0) -> None:
@@ -191,19 +216,20 @@ class GrblController:
     def read_lines(self) -> list[str]:
         if not self.is_open:
             return []
-        available = self.port.in_waiting
-        if available:
-            chunk = self.port.read(available)
-            self._receive_buffer.extend(chunk)
-            self._raw_pending.extend(chunk)
-            del self._raw_pending[:-4096]
-        lines: list[str] = []
-        while b"\n" in self._receive_buffer:
-            line, _, remainder = self._receive_buffer.partition(b"\n")
-            self._receive_buffer = bytearray(remainder)
-            decoded = line.decode("ascii", errors="replace").strip()
-            if decoded:
-                lines.append(decoded)
+        with self.lock:
+            available = self.port.in_waiting
+            if available:
+                chunk = self.port.read(available)
+                self._receive_buffer.extend(chunk)
+                self._raw_pending.extend(chunk)
+                del self._raw_pending[:-4096]
+            lines: list[str] = []
+            while b"\n" in self._receive_buffer:
+                line, _, remainder = self._receive_buffer.partition(b"\n")
+                self._receive_buffer = bytearray(remainder)
+                decoded = line.decode("ascii", errors="replace").strip()
+                if decoded:
+                    lines.append(decoded)
         return lines
 
     def read_raw(self) -> bytes:
@@ -216,7 +242,8 @@ class GrblController:
         """A bare newline: wakes a controller that did not reset when the port opened."""
         if not self.is_open:
             raise RuntimeError("The serial controller is not connected.")
-        self.port.write(b"\n")
+        with self.lock:
+            self.port.write(b"\n")
 
     @property
     def port_name(self) -> str:

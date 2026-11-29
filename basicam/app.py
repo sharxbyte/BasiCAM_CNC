@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QTableWidget,
     QTableWidgetItem,
+    QTabBar,
     QTabWidget,
     QTextEdit,
     QToolTip,
@@ -83,6 +84,9 @@ from basicam.about import APP_VERSION, show_terms_dialog
 from basicam.kill_button import KillButton
 from basicam.toggle_switch import ToggleSwitch
 from basicam.flow_layout import FlowLayout
+from basicam.background_job import (LeaveMachineModeDialog, OpenDuringJobDialog, bounds_union,
+                                    placement_beside)
+from basicam.program_pump import ProgramPump
 from basicam.project_bundle import default_session_cache
 from basicam.session_state import (fresh_session_requested, remember as remember_dir, reset_for_fresh_session,
                                    reset_for_version, start_dir)
@@ -299,6 +303,8 @@ def _shrinkable_combo(combo) -> None:
 CHECKLIST_ACTIONS_ON_PANEL = frozenset({"Connect", "Home", "Unlock", "Verify position", "Limit-switch test"})        # a homing cycle may take this long with no status reports (v4 Block 1)
 GRID_LINE_WIDTH = 1.0           # origin axes use the same line width as the grid
 KILL_HOLD_TIMEOUT_S = 2.0
+PAUSE_STAGE_TIMEOUT_S = 15.0  # v5 Block 2: each pause step (stop, spindle off, reset, retract)
+WORKFLOW_MENUS = ("File", "Edit", "Sketch", "View", "Tools", "Turning")  # per-workflow menus (viewport tabs)
 KILL_RESET_SETTLE_S = 0.6
 KILL_RESET_TIMEOUT_S = 5.0
 KILL_UNLOCK_TIMEOUT_S = 3.0
@@ -437,7 +443,14 @@ class WorkspaceBundleMixin:
     """Drop-in integration helpers for .BCAM bundles, crash recovery, autosave, and undo/redo."""
 
     def init_bundle_and_history(self) -> None:
-        self.session_manager = CrashResilientSessionManager()
+        host = getattr(self, "secondary_host", None)
+        if host is not None:  # a workflow tab autosaves into its own folder (recovered by the main window)
+            import uuid
+
+            self.session_manager = CrashResilientSessionManager(
+                default_session_cache() / "workflows" / uuid.uuid4().hex)
+        else:
+            self.session_manager = CrashResilientSessionManager()
         settings = getattr(self, "settings", None)
         try:
             limit = int(settings.value("history/limit", 50)) if settings is not None else 50
@@ -449,7 +462,8 @@ class WorkspaceBundleMixin:
         self.session_manager.mark_session_started()
         self._bind_bundle_actions()
         # Runs once the window is built: restoring a snapshot needs the project panel and stock widgets.
-        QTimer.singleShot(0, self, self._check_crash_recovery)  # dropped if the window is gone first
+        if host is None:
+            QTimer.singleShot(0, self, self._check_crash_recovery)  # dropped if the window is gone first
 
     def _bind_bundle_actions(self) -> None:
         self.save_bcam_action = QAction("Save Project (.bcam)", self)
@@ -506,6 +520,11 @@ class WorkspaceBundleMixin:
         extras["machine"] = {"id": machine.machine_id, "profile": machine.to_dict()} if machine else None
         extras["sketch_state"] = self.sketch_workflow.state_dict()
         extras["sketch_relations"] = [r.to_dict() for r in getattr(self.sketch_workflow, "relations", [])]
+        manager = getattr(self, "fixture_manager", None)
+        if manager is not None:  # v5 Block 2: fixtures and KEEP OUTs (a running job's) travel with the project
+            from dataclasses import asdict as _asdict
+
+            extras["fixtures"] = [_asdict(f) for f in manager.fixtures]
         if hasattr(self, "assignment_ledger"):
             extras["tool_assignments"] = self.assignment_ledger.to_dict()
         if getattr(self, "gcode_progress", None):
@@ -534,6 +553,8 @@ class WorkspaceBundleMixin:
         )
         saved_spec = self._loaded_extras.get("stock_spec")
         self.stock_spec = StockSpec.from_dict(saved_spec) if isinstance(saved_spec, dict) else None
+        if "fixtures" in self._loaded_extras and hasattr(self, "fixture_manager"):
+            self._load_fixtures(self._loaded_extras.get("fixtures") or [])
         if hasattr(self, "stock_kind_label"):
             self._refresh_stock_kind_label()
         self.sketch_notes ={str(k): str(v) for k, v in dict(self._loaded_extras.get("sketch_notes", {})).items()}
@@ -700,6 +721,12 @@ class WorkspaceBundleMixin:
 
     def _update_window_title(self) -> None:
         self.setWindowTitle(self._project_title())
+        host = getattr(self, "secondary_host", None)
+        if host is not None and hasattr(host, "workflow_tabs"):
+            index = host.workflow_tabs.indexOf(self)
+            if index > 0:
+                name = self.project_name_label.text() if hasattr(self, "project_name_label") else "Workflow"
+                host.workflow_tabs.setTabText(index, name + (" *" if getattr(self, "_project_dirty", False) else ""))
 
     def _mark_dirty(self) -> None:
         if not getattr(self, "_project_dirty", False):
@@ -741,6 +768,12 @@ class WorkspaceBundleMixin:
         self._write_project(file_path)
 
     def open_project_bcam(self) -> None:
+        target = self._open_target("project", "the project")
+        if target is None:
+            return
+        if target == "tab":
+            self._new_workflow_tab(lambda tab: tab.open_project_bcam())
+            return
         folder = str(self.current_bcam_path.parent if self.current_bcam_path else start_dir(self.settings, "project"))
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Open Project Bundle", folder, "BasiCAM Bundle (*.bcam);;All Files (*)"
@@ -781,6 +814,35 @@ class WorkspaceBundleMixin:
             recovered = self.session_manager.recover_last_good_snapshot()
             if recovered is not None:
                 self.apply_workspace_snapshot(recovered)
+        self._recover_workflow_tabs()
+
+    def _recover_workflow_tabs(self) -> None:
+        """Workflow tabs left by a session that did not close cleanly: reopen them, or drop them."""
+        import shutil
+
+        root = default_session_cache() / "workflows"
+        folders = [f for f in sorted(root.glob("*")) if f.is_dir()] if root.is_dir() else []
+        found = []
+        for folder in folders:
+            try:
+                snapshot = CrashResilientSessionManager(folder).recover_last_good_snapshot()
+            except Exception:
+                snapshot = None
+            if snapshot is not None:
+                found.append((folder, snapshot))
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
+        if not found:
+            return
+        reply = QMessageBox.question(
+            self, "Recover workflow tabs?",
+            f"The previous session also had {len(found)} other workflow tab(s). Reopen them from their last autosave?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        for folder, snapshot in found:
+            if reply == QMessageBox.StandardButton.Yes:
+                tab = self._new_workflow_tab()
+                tab.apply_workspace_snapshot(snapshot)
+            shutil.rmtree(folder, ignore_errors=True)
 
     def handle_clean_shutdown(self) -> None:
         """Call inside your main window's closeEvent after any final save/prompt."""
@@ -1319,14 +1381,18 @@ class CamWorkspaceTabsMixin:
             "Exported CAM package:\n" + "\n".join(f"- {k}: {v}" for k, v in paths.items())
         )
 class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, secondary_host=None) -> None:
+        """``secondary_host``: the main window this workflow is a viewport tab of (v5 Block 2). A secondary
+        workflow has its own parts, setups, undo history, autosave and .bcam file, but no machine control."""
         super().__init__()
+        self.secondary_host = secondary_host
         self.settings = QSettings("BasiCAM", "BasiCAM CNC")
         # an older version's window layout is not reused; a fresh-session start (test launches) also drops
         # the mode and the recovery cache. Remembered folders (paths/*) always stay.
-        reset_for_version(self.settings, APP_VERSION)
-        if fresh_session_requested():
-            reset_for_fresh_session(self.settings, default_session_cache())
+        if secondary_host is None:
+            reset_for_version(self.settings, APP_VERSION)
+            if fresh_session_requested():
+                reset_for_fresh_session(self.settings, default_session_cache())
         activate_theme(self.settings)
         self._sync_terminal_colors()
         set_dwg_converter(str(self.settings.value("import/dwg_converter", "") or ""))
@@ -1341,13 +1407,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.last_wco: tuple[float, float, float] | None = None
         self.preflight_complete = False
         self._preflight_pending = False
-        self.terminal_core = TerminalCore(self.settings)
+        # a workflow tab logs into the main window's terminal (one log file, one console)
+        self.terminal_core = secondary_host.terminal_core if secondary_host is not None else TerminalCore(self.settings)
         self.motion_guard = MotionGuard(self)
         self.setWindowTitle("BasiCAM CNC")
         self.resize(1500, 930)
         # Every dialog fits the screen it opens on and remembers its size (roadmap v3 Block 1).
         self.window_fitter = WindowFitter(self.settings, self)
-        QApplication.instance().installEventFilter(self.window_fitter)
+        if secondary_host is None:
+            QApplication.instance().installEventFilter(self.window_fitter)
         self.init_bundle_and_history()
         self.feature_recognizer = DynamicFeatureRecognizer()
         self.gcode_validator = GCodeValidator()
@@ -1448,6 +1516,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.streaming_program = False
         self.gcode_progress: dict | None = None
         self.advanced_editor = None
+        # v5 Block 2: background jobs, pause, the running job's edit lock and workflow tabs
+        self.program_pump: ProgramPump | None = None
+        self.background_job = False
+        self._pause_state = ""  # "", holding, spindle, reset, retracting, paused, failed
+        self.paused_job: dict | None = None
+        self._job_lock: dict | None = None
+        self.secondary_workflows: list = []
+        self._secondary_tab_current = False
         self._build_ui()
         self._load_machine_state()
         self.parts_list.installEventFilter(self)
@@ -1639,7 +1715,18 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         splitter.addWidget(self._build_view_panel())
         self.main_splitter = splitter
         splitter.setSizes([245, 900])
-        root_layout.addWidget(splitter, 1)
+        # v5 Block 2: one workflow per viewport tab; the first is this window's own (it runs the machine)
+        self.workflow_tabs = QTabWidget()
+        self.workflow_tabs.setObjectName("workflowTabs")
+        self.workflow_tabs.setDocumentMode(True)
+        self.workflow_tabs.setTabBarAutoHide(True)
+        self.workflow_tabs.setTabsClosable(True)
+        self.workflow_tabs.addTab(splitter, "This job")
+        self.workflow_tabs.tabBar().setTabButton(0, QTabBar.ButtonPosition.RightSide, None)
+        self.workflow_tabs.tabBar().setTabButton(0, QTabBar.ButtonPosition.LeftSide, None)
+        self.workflow_tabs.tabCloseRequested.connect(self._close_workflow_tab)
+        self.workflow_tabs.currentChanged.connect(self._on_workflow_tab_changed)
+        root_layout.addWidget(self.workflow_tabs, 1)
         self.setCentralWidget(root)
         self._install_workflow_tabs()
         self._build_machine_dock()
@@ -1678,6 +1765,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.kill_shortcut = QShortcut(QKeySequence(KILL_SHORTCUT), self)
         self.kill_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)  # works from every BasiCAM window
         self.kill_shortcut.activated.connect(self._kill_machine)
+        if getattr(self, "secondary_host", None) is not None:
+            # one application-wide KILL shortcut only: a second one would make the key ambiguous (neither fires)
+            self.kill_shortcut.setEnabled(False)
+            self.kill_shortcut.setKey(QKeySequence())
 
     def _load_tool_inventory(self) -> list[ToolDefinition]:
         tools = None
@@ -1980,15 +2071,55 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         def shown(rule) -> bool:
             return show_all or ui_visibility.visible(rule, traits)
 
-        for name, rule in ui_visibility.COMMAND_RULES.items():
-            action = self.command_actions.get(name)
+        # v5 Block 1: menus follow the mode once a mode has been applied (start-up always applies one)
+        ui_mode = getattr(self, "ui_mode", "design") if getattr(self, "_mode_applied", False) else None
+        other_tab = bool(getattr(self, "_secondary_tab_current", False))
+        menus_of = getattr(self, "command_menus", {})
+
+        def mode_hidden(name: str, mode_rule: str) -> bool:
+            if other_tab and menus_of.get(name) in WORKFLOW_MENUS:
+                return True  # another workflow tab is shown: its own menus serve it (v5 Block 2)
+            return ui_mode is not None and not ui_visibility.shown_in_mode(mode_rule, ui_mode)
+
+        def hide_for_mode(action, hidden: bool) -> None:
+            """Only hide what the mode hides, and only show again what this hid (beginner mode, the
+            Advanced G-code gate and the machine controls keep their own state). A hidden action's
+            shortcut does not fire."""
+            if hidden:
+                if action.isVisible():
+                    action.setProperty("modeHidden", True)
+                    action.setVisible(False)
+            elif action.property("modeHidden"):
+                action.setProperty("modeHidden", None)
+                action.setVisible(True)
+
+        for name, action in self.command_actions.items():
+            hidden = mode_hidden(name, ui_visibility.command_mode(name))
+            if name in ui_visibility.COMMAND_RULES:  # machine-type rules own these (v3 Block 5)
+                on = shown(ui_visibility.COMMAND_RULES[name])
+                action.setEnabled(on)
+                action.setProperty("modeHidden", None)
+                action.setVisible(on and not hidden)
+                if on and hidden:
+                    action.setProperty("modeHidden", True)
+            else:
+                hide_for_mode(action, hidden)
+        for attribute, mode_rule in ui_visibility.ACTION_MODES.items():
+            action = getattr(self, attribute, None)
             if action is not None:
-                action.setVisible(shown(rule))  # a hidden action's shortcut does not fire
-                action.setEnabled(shown(rule))
+                hide_for_mode(action, mode_hidden(attribute, mode_rule))
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None:
+            hide_for_mode(terminal.toggleViewAction(), ui_mode is not None and ui_mode != "machine")
         for title, rule in ui_visibility.MENU_RULES.items():
             menu = getattr(self, "machine_menus", {}).get(title)
             if menu is not None:
                 menu.menuAction().setVisible(shown(rule))
+        hidden_titles = {title for title, rule in ui_visibility.MENU_RULES.items() if not shown(rule)}
+        if other_tab:
+            hidden_titles |= set(WORKFLOW_MENUS)
+        self._set_workflow_shortcuts(not other_tab)
+        self._hide_empty_menus(hidden_titles)
         tabs = getattr(self, "machine_tabs", None)
         if tabs is not None:
             for index in range(tabs.count()):
@@ -2004,6 +2135,22 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             if widget is not None:
                 widget.setVisible(True)
         self._refresh_operation_kinds(traits, show_all)
+
+    def _hide_empty_menus(self, hidden_titles: set[str] = frozenset()) -> None:
+        """A menu with no visible command left (in this mode, for this machine) is hidden too."""
+        def has_visible(menu) -> bool:
+            for action in menu.actions():
+                if action.isSeparator() or not action.isVisible():
+                    continue
+                sub = action.menu()
+                if sub is None or has_visible(sub):
+                    return True
+            return False
+
+        for action in self.menuBar().actions():
+            menu = action.menu()
+            if menu is not None:
+                action.setVisible(menu.title() not in hidden_titles and has_visible(menu))
 
     def _refresh_operation_kinds(self, traits: set[str] | None = None, show_all: bool | None = None) -> None:
         combo = getattr(self, "operation_kind", None)
@@ -2178,6 +2325,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.addAction(action)
         self.command_actions[name] = action
         self.default_shortcuts[name] = shortcut
+        if not hasattr(self, "command_menus"):
+            self.command_menus: dict[str, str] = {}
+        top = menu
+        while isinstance(top.parent(), QMenu):
+            top = top.parent()
+        self.command_menus[name] = top.title()
         return action
 
     def _build_menus(self) -> None:
@@ -2511,7 +2664,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.hold_button = QPushButton("Feed hold")
         self.hold_button.clicked.connect(lambda: self._send_realtime(b"!", "Feed hold"))
         self.resume_button = QPushButton("Resume")
-        self.resume_button.clicked.connect(lambda: self._send_realtime(b"~", "Cycle start"))
+        self.resume_button.clicked.connect(lambda: self.resume_paused_job() if self.paused_job else
+                                           self._send_realtime(b"~", "Cycle start"))
         # v4 Block 6: spindle controls beside the jog pad (laser machines: the gated test fire instead)
         self.spindle_group = QGroupBox("Spindle")
         spindle_layout = QGridLayout(self.spindle_group)
@@ -3437,10 +3591,21 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         material = store.get(self.stock_material.currentText()) if store is not None else None
         return material.family if material is not None else ""
 
+    def _machine_aux_kinds(self) -> list[str]:
+        machine = getattr(self, "current_machine", None)
+        return [o.kind for o in machine.aux_output_list()] if machine is not None else []
+
     def _default_aux(self) -> list[str]:
+        """The process / material defaults, limited to the auxiliaries this machine has (v5 Block 3)."""
         machine = getattr(self, "current_machine", None)
         process = machine.process if machine is not None else "mill"
-        return default_aux_for(process, self._material_family())
+        have = set(self._machine_aux_kinds())
+        return [k for k in default_aux_for(process, self._material_family()) if k in have]
+
+    def _missing_operation_aux(self) -> list[tuple[str, str]]:
+        """(operation, auxiliary) pairs naming an auxiliary the machine does not have (left out of the G-code)."""
+        have = set(self._machine_aux_kinds())
+        return [(op.name, AUX_KINDS.get(k, k)) for op in self.operations for k in self._operation_aux(op) if k not in have]
 
     def _operation_aux(self, op) -> list[str]:
         kinds = list(getattr(op, "aux", []) or [])
@@ -3487,11 +3652,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 widget.setParent(None)  # gone at once, not after the next event loop pass
                 widget.deleteLater()
         machine = getattr(self, "current_machine", None)
-        for output in (machine.aux_output_list() if machine is not None else []):
+        outputs = machine.aux_output_list() if machine is not None else []
+        for output in outputs:
             button = QPushButton(AUX_KINDS.get(output.kind, output.kind).split(" (")[0])
             button.setCheckable(True)
             button.toggled.connect(lambda on, k=output.kind: self.toggle_aux(k, on))
             self.aux_buttons_row.addWidget(button)
+        if not outputs:
+            hint = QLabel("No auxiliaries set up for this machine: Machine settings > Auxiliaries.")
+            hint.setObjectName("mutedText")
+            hint.setWordWrap(True)
+            self.aux_buttons_row.addWidget(hint)
         self.usage_table.setRowCount(0)
         if machine is None:
             return
@@ -3542,11 +3713,19 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._refresh_aux_usage_panel()
 
     def toggle_aux(self, kind: str, on: bool) -> bool:
-        """Switch an auxiliary by hand; refused while a program is running."""
+        """Switch an auxiliary by hand; refused while a program is running, in Setup mode, when
+        disconnected or in alarm (the readiness gate, v5 Block 3)."""
         if self._program_running():
             self.statusBar().showMessage("Auxiliaries are switched by the program while it runs.", 4000)
             return False
+        result = self.readiness("aux")
+        if not result.allowed:
+            self._refuse(result, "Auxiliary")
+            return False
         machine = getattr(self, "current_machine", None)
+        if kind not in self._machine_aux_kinds():
+            self.statusBar().showMessage("This machine has no such auxiliary (Machine settings > Auxiliaries).", 4000)
+            return False
         lines = aux_lines(machine.aux_output_list() if machine is not None else [], [kind], on)
         if self.grbl_controller is None:
             self.statusBar().showMessage("Connect the machine first.", 3000)
@@ -3949,8 +4128,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             booting = hs is not None and hs.state in ("boot_wait", "query")
             if self.machine_poll_ticks % 5 == 0 and not booting:
                 self.grbl_controller.send_realtime(b"?")
-            raw = self.grbl_controller.read_raw() if hasattr(self.grbl_controller, "read_raw") else b""
-            lines = self.grbl_controller.read_lines()
+            if getattr(self, "program_pump", None) is not None:
+                raw, lines = b"", self._drain_pump()  # the pump thread owns reading while it streams
+            else:
+                raw = self.grbl_controller.read_raw() if hasattr(self.grbl_controller, "read_raw") else b""
+                lines = self.grbl_controller.read_lines()
             if hs is not None and not hs.done:
                 for command in hs.feed(lines, raw) + hs.tick(self._clock()):
                     if isinstance(command, bytes):
@@ -3991,6 +4173,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             if status is not None:
                 self.grbl_status = status
                 self._status_received(status)
+                self._advance_pause(status)
+                if getattr(self, "ui_mode", "design") != "machine":
+                    self._show_kill_and_terminal_for_mode()  # a background job ending hides KILL again
                 if status.work_offset is not None:
                     self.last_wco = tuple(status.work_offset)
                 if status.state.casefold().startswith("alarm") and self.preflight_complete:
@@ -4340,6 +4525,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             if previous == mode:
                 self._sync_mode_buttons()
                 return
+            if previous == "machine" and not self._leave_machine_mode_ok():
+                self._sync_mode_buttons()  # cancelled: stay in Machine mode
+                return
             self.settings.setValue(f"window/state_{previous}", self.saveState())
         self.ui_mode = mode
         self._mode_applied = True
@@ -4370,11 +4558,476 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.machine_dock.show()
             self.terminal.show()
             self.terminal.takeover(False)
+        else:
+            self.machine_dock.hide()  # v5 Block 1: Setup mode has no machine controls
         self._set_machine_tab_visible("Console", not machine)  # the terminal is the console in Machine mode
+        tabs = getattr(self, "workflow_tabs", None)
+        if tabs is not None:
+            if machine:
+                tabs.setCurrentIndex(0)  # the machine runs this window's own workflow
+            for index in range(1, tabs.count()):
+                tabs.setTabEnabled(index, not machine)
+        self._apply_machine_visibility()  # menus follow the mode
+        self._show_kill_and_terminal_for_mode()
         self._place_kill_dock()
         if machine and not restored:
             self.resizeDocks([self.machine_dock], [max(460, self.width() // 3)], Qt.Orientation.Horizontal)
         self._sync_mode_buttons()
+
+    def _in_setup_mode(self) -> bool:
+        """Setup mode, once a mode has been applied (start-up always applies one; a window that never had a
+        mode applied, such as a bare test window, is not restricted)."""
+        return bool(getattr(self, "_mode_applied", False)) and getattr(self, "ui_mode", "design") != "machine"
+
+    def _kill_and_terminal_wanted(self) -> bool:
+        """Machine mode always; Setup mode only while a job runs in the background (or a pause has not
+        yet been confirmed stopped and retracted)."""
+        if not self._in_setup_mode():
+            return True
+        return bool(self._background_job_active())
+
+    def _background_job_active(self) -> bool:
+        return bool(getattr(self, "background_job", False) and (self._program_running() or self._machine_busy()))             or getattr(self, "_pause_state", "") not in ("", "paused")
+
+    def _machine_busy(self) -> bool:
+        """Something is moving or turning: a program, a jog, homing, or the spindle / beam on."""
+        if self.grbl_controller is None:
+            return bool(self._program_running())
+        status = self.grbl_status
+        state = status.state.casefold() if status is not None else ""
+        spindle = (status.spindle_rpm or 0.0) if status is not None else 0.0
+        return bool(self._program_running() or state in ("run", "jog", "home") or spindle > 0.0
+                    or getattr(self, "homing_in_progress", False))
+
+    def _show_kill_and_terminal_for_mode(self) -> None:
+        wanted = self._kill_and_terminal_wanted()
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None:
+            terminal.setVisible(wanted)
+            if wanted:
+                terminal.takeover(False)
+        dock = getattr(self, "kill_dock", None)
+        if dock is not None:
+            dock.setVisible(wanted)
+        label = getattr(self, "background_job_label", None)
+        if label is not None:
+            show = getattr(self, "ui_mode", "design") != "machine" and self._background_job_active()
+            if show:
+                label.setText(self._background_status_text())
+            label.setVisible(show)
+
+    def _enter_setup_for_open(self) -> bool:
+        """Opening a part or file switches to Setup mode first (v5 Block 1); False if the user stayed."""
+        if getattr(self, "ui_mode", "design") == "machine":
+            self.set_ui_mode("design")
+        return getattr(self, "ui_mode", "design") != "machine"
+
+    # ------------------------------------------------------------ background jobs (v5 Block 2)
+    def _job_label(self) -> str:
+        progress = getattr(self, "gcode_progress", None) or {}
+        return str(progress.get("label") or "The program")
+
+    def _job_in_progress(self) -> bool:
+        """A program streams, or a paused job waits to be resumed."""
+        return bool(self._program_running() or getattr(self, "paused_job", None))
+
+    def _leave_machine_mode_ok(self) -> bool:
+        """Leaving Machine mode with the machine busy: background (with a warning), pause, or stay."""
+        if not self._machine_busy():
+            self.background_job = False
+            return True
+        if not self._program_running():
+            QMessageBox.information(
+                self, "The machine is moving",
+                "The machine is jogging or homing, or the spindle is on. Let it stop (or stop it) before "
+                "switching to Setup mode.")
+            return False
+        dialog = LeaveMachineModeDialog(self._job_label(), self)
+        dialog.exec()
+        if dialog.choice == "background":
+            self.background_job = True
+            self.terminal_core.log("warning", f"{self._job_label()} keeps running in the background: "
+                                              "monitor the machine closely.")
+            return True
+        if dialog.choice == "pause":
+            return self.pause_job()
+        return False
+
+    def _background_status_text(self) -> str:
+        progress = getattr(self, "gcode_progress", None) or {}
+        total = int(progress.get("lines", 0) or 0)
+        done = max(0, int(progress.get("acked", 0) or 0) - int(progress.get("start_line", 1) or 1) + 1)
+        percent = f" {100 * done // total}%" if total else ""
+        state = self.grbl_status.state if self.grbl_status is not None else ""
+        if self._pause_state and self._pause_state != "paused":
+            return f"Pausing {self._job_label()}... (Machine mode)"
+        return f"Running: {self._job_label()}{percent} {state} · Machine mode".strip()
+
+    # ------------------------------------------------------------ pause with retract (v5 Block 2)
+    def pause_job(self) -> bool:
+        """Pause: feed hold, spindle (and beam) off, then lift the tool by the machine's pause retract."""
+        if self.grbl_controller is None or not self._program_running():
+            return False
+        self._pause_state = "holding"
+        self._pause_info = {"label": self._job_label(), "retract": True, "offset": self.stream_source_offset}
+        self._pause_deadline = time.monotonic() + PAUSE_STAGE_TIMEOUT_S
+        self._pause_warned = False
+        self._send_realtime(b"!", "Pause: feed hold (!)")
+        self.terminal_core.log("info", "Pause: waiting for the machine to stop, then the spindle stops and the tool lifts.")
+        self._show_kill_and_terminal_for_mode()
+        return True
+
+    def _pause_retract_distance(self) -> float:
+        machine = self.current_machine
+        if machine is None:
+            return 0.0
+        wanted = max(0.0, float(getattr(machine, "pause_retract_mm", 5.0) or 0.0))
+        if wanted <= 0.0:
+            return 0.0
+        z_now = float(self.motion_guard.position()[2])
+        distance = min(wanted, self._z_top(KILL_Z_STOP_MARGIN_MM) - z_now)
+        if distance <= 0.001:
+            return 0.0
+        try:
+            problems = self.motion_guard.check_axis_jog("Z", distance)
+        except Exception:
+            problems = []
+        if problems:
+            self.terminal_core.log("warning", f"Pause: no retract ({problems[0].text}).")
+            return 0.0
+        return distance
+
+    def _advance_pause(self, status) -> None:
+        stage = getattr(self, "_pause_state", "")
+        if stage in ("", "paused", "failed"):
+            return
+        state = status.state.casefold()
+        now = time.monotonic()
+        info = self._pause_info
+        if state.startswith("alarm") and stage in ("reset", "retracting"):
+            self._pause_state = "failed"
+            self.position_verified = False
+            self.terminal_core.log("error", "Pause: the controller went into alarm after the reset; the position "
+                                            "is no longer verified. Home before resuming.")
+            self._show_kill_and_terminal_for_mode()
+            return
+        if stage == "holding" and state == "hold:0":
+            pump = getattr(self, "program_pump", None)
+            info["resume_index"] = pump.index_for_number(status.line_number) if pump is not None else None
+            info["lines"] = list(self.stream_lines)
+            self._send_realtime(b"\x9e", "Pause: spindle stop")
+            self._pause_state, self._pause_deadline = "spindle", now + PAUSE_STAGE_TIMEOUT_S
+        elif stage == "spindle" and status.spindle_off_confirmed():
+            if info.get("resume_index") is None:
+                # the exact line is unknown: stay in the hold with the spindle stopped, never guess a line
+                info["retract"] = False
+                self.terminal_core.log("warning", "Paused with the spindle stopped. The controller did not report the "
+                                                  "executing line (Ln), so the tool was not lifted; Resume continues the hold.")
+                self._finish_pause()
+            else:
+                pump = getattr(self, "program_pump", None)
+                if pump is not None:
+                    pump.stop()
+                self._pause_state, self._pause_deadline = "reset", now + PAUSE_STAGE_TIMEOUT_S
+                self._finish_stream(False)
+                self._send_realtime(b"\x18", "Pause: soft reset (the machine is stopped, its position is kept)")
+        elif stage == "reset" and state == "idle":
+            distance = self._pause_retract_distance()
+            if distance > 0.0:
+                info["retract_z"] = float(self.motion_guard.position()[2]) + distance
+                feed = self._kill_retract_feed() if hasattr(self, "_kill_retract_feed") else 300.0
+                self.grbl_controller.send_line(f"$J=G91 G21 Z{distance:.3f} F{feed:.0f}")
+                self.terminal_core.log("command", f"Pause: lift Z {distance:.3f} mm")
+                self._pause_state, self._pause_deadline = "retracting", now + PAUSE_STAGE_TIMEOUT_S
+            else:
+                self._finish_pause()
+        elif stage == "retracting" and state == "idle":
+            target = info.get("retract_z")
+            if target is None or abs(float(self.motion_guard.position()[2]) - target) < 0.05:
+                self._finish_pause()
+        if self._pause_state not in ("paused", "failed") and now > self._pause_deadline and not self._pause_warned:
+            self._pause_warned = True
+            self.terminal_core.log("warning", f"Pause has not finished ({self._pause_state}); KILL stays visible.")
+
+    def _finish_pause(self) -> None:
+        self._pause_state = "paused"
+        self.paused_job = dict(self._pause_info)
+        where = (f" at line {self.paused_job['offset'] + self.paused_job['resume_index'] + 1}"
+                 if self.paused_job.get("resume_index") is not None else "")
+        self.terminal_core.log("info", f"Paused {self.paused_job['label']}{where}. Resume it from Machine mode.")
+        self._show_kill_and_terminal_for_mode()
+        self._set_machine_controls()
+
+    def resume_paused_job(self) -> bool:
+        """Machine mode only: back over the paused point, spindle on, plunge, continue from the exact line."""
+        job = getattr(self, "paused_job", None)
+        if job is None:
+            return False
+        if self._in_setup_mode():
+            self._refuse(readiness_rules.Readiness(False, readiness_rules.SETUP_MODE_REASON, "Machine mode"), "Resume")
+            return False
+        if not job.get("retract"):
+            self._send_realtime(b"~", "Resume (~)")
+            self.paused_job, self._pause_state = None, ""
+            return True
+        lines, index = job["lines"], int(job["resume_index"])
+        program = parse_program("\n".join(lines))
+        line = index + 1
+        safe_z = float(getattr(self.active_setup, "safe_z_mm", 5.0)) + max(
+            (p.position[2] for p in program.lines[:line]), default=0.0)
+        preamble = build_resume_preamble(program, line, safe_z, manual_spindle=self.manual_spindle_box.isChecked())
+        ok = self.start_program_stream(preamble + lines[index:], f"Resume {job['label']}",
+                                       start_line=job["offset"] + line)
+        if ok:
+            self.paused_job, self._pause_state = None, ""
+        return ok
+
+    # ------------------------------------------------------------ the running job cannot be edited (v5 Block 2)
+    def _start_job_lock(self) -> None:
+        self._job_lock = {"parts": len(self.parts), "setups": len(self.setups)}
+        self._job_lock["fingerprint"] = self._job_fingerprint()
+
+    @staticmethod
+    def _plain_repr(value) -> str:
+        return re.sub(r" at 0x[0-9A-Fa-f]+", "", repr(value))
+
+    def _job_fingerprint(self):
+        lock = self._job_lock or {"parts": 0, "setups": 0}
+        parts = []
+        for part in self.parts[:lock["parts"]]:
+            bounds = tuple(round(float(v), 4) for v in part.mesh.bounds) if part.mesh is not None and part.mesh.n_points else None
+            parts.append((part.name, getattr(part.role, "value", part.role), bounds))
+        setups = [self._plain_repr(setup) for setup in self.setups[:lock["setups"]]]
+        return len(self.parts) >= lock["parts"], parts, len(self.setups) >= lock["setups"], setups
+
+    def _locked_fixtures(self) -> list:
+        return [f for f in getattr(getattr(self, "fixture_manager", None), "fixtures", []) or [] if getattr(f, "locked", False)]
+
+    def _edit_lock_active(self) -> bool:
+        if self._job_lock is not None and not self._program_running() and self._machine_and_spindle_stopped():
+            self._job_lock = None  # stopped: the job may be edited again
+        return self._job_lock is not None
+
+    def _enforce_job_lock(self, label: str) -> None:
+        if self._job_lock is None or self._job_fingerprint() == self._job_lock["fingerprint"]:
+            return
+        undo = getattr(self, "_undo_stack", [])
+        if undo:
+            _label, snap = undo.pop()
+            self._history_restore(snap)
+            self._refresh_history_action_states()
+        message = (f"{label} refused: the running job cannot be edited until the machine and spindle are stopped. "
+                   "Add a new instance or open a new workflow tab for the next job.")
+        self.terminal_core.log("warning", message)
+        self.statusBar().showMessage(message, 8000)
+
+    # ------------------------------------------------------------ opening files during a job (v5 Block 2)
+    def _open_target(self, kind: str, label: str) -> str | None:
+        """'here', 'tab' or 'instance' (None: cancelled). Opening switches to Setup mode first."""
+        if not self._enter_setup_for_open():
+            return None
+        if not self._job_in_progress():
+            return "here"
+        instance_ok = kind == "part"
+        reason = "" if instance_ok else "A project or stock opens in a new tab while a job runs."
+        dialog = OpenDuringJobDialog(label, instance_ok, reason, self)
+        dialog.exec()
+        return None if dialog.choice == "cancel" else dialog.choice
+
+    def _running_job_bounds_machine(self):
+        """The running job's extent (its stock and parts, as placed) in machine coordinates."""
+        lock = self._job_lock or {"parts": len(self.parts)}
+        bounds = [p.mesh.bounds for p in self.parts[:lock["parts"]] if p.mesh is not None and p.mesh.n_points]
+        union = bounds_union(bounds)
+        if union is None:
+            return None
+        wco = tuple(float(v) for v in self.motion_guard.work_offset())
+        return (union[0] + wco[0], union[1] + wco[0], union[2] + wco[1], union[3] + wco[1],
+                union[4] + wco[2], union[5] + wco[2])
+
+    def _add_running_job_keep_out(self):
+        """A locked KEEP OUT box around the running job, absolute in the workspace (machine coordinates)."""
+        box = self._running_job_bounds_machine()
+        if box is None:
+            return None
+        label = self._job_label()
+        index = len(self.fixture_manager.fixtures) + 1
+        fixture = WorkholdingFixture(
+            fixture_id=f"KEEP_{index:02d}", name=f"KEEP OUT · {label}", kind="Running job",
+            position_mm=((box[0] + box[1]) / 2, (box[2] + box[3]) / 2, box[4]),
+            dimensions_mm=(box[1] - box[0], box[3] - box[2], box[5] - box[4]),
+            clearance_margin_mm=0.0, keep_out=True, locked=True, machine_absolute=True)
+        self.fixture_manager.add_fixture(fixture)
+        self._refresh_fixtures_list()
+        return fixture
+
+    def import_as_new_instance(self) -> list:
+        """Add parts as a new instance in the current setup table: the running job becomes a locked KEEP OUT
+        (absolute in the workspace) and the new parts are placed relative to it, in a new setup."""
+        from basicam.transforms import translate_part
+
+        paths = self._choose_part_paths("Import part(s) for the next job")
+        if not paths:
+            return []
+        keep_out = self._add_running_job_keep_out()
+        running = self.active_setup
+        self.setups.append(MachiningSetup(
+            name=f"Setup {len(self.setups) + 1} (next job)", orientation=running.orientation,
+            color=SETUP_PALETTE[len(self.setups) % len(SETUP_PALETTE)], work_offset=running.work_offset,
+            safe_z_mm=running.safe_z_mm))
+        self.active_setup_index = len(self.setups) - 1
+        new_parts = self._load_part_paths(paths, replace_workspace=False)
+        if keep_out is not None and new_parts:
+            wco = tuple(float(v) for v in self.motion_guard.work_offset())
+            px, py, pz = keep_out.position_mm
+            dx, dy, dz = keep_out.dimensions_mm
+            keep_work = (px - dx / 2 - wco[0], px + dx / 2 - wco[0], py - dy / 2 - wco[1], py + dy / 2 - wco[1])
+            union = bounds_union([p.mesh.bounds for p in new_parts if p.mesh is not None and p.mesh.n_points])
+            machine = self.current_machine
+            travel = tuple(machine.travel_mm[:2]) if machine is not None else None
+            if union is not None:
+                shift = placement_beside(keep_work, union, travel)
+                for part in new_parts:
+                    moved = translate_part(part, (shift[0], shift[1], 0.0))  # mesh, edges and B-rep together
+                    part.mesh, part.edge_mesh = moved.mesh, moved.edge_mesh
+                    part.brep_shape, part.solid_shape = moved.brep_shape, moved.solid_shape
+                self.terminal_core.log("info", f"New instance: {len(new_parts)} part(s) placed beside the KEEP OUT "
+                                               f"(+{shift[0]:.1f}, +{shift[1]:.1f} mm from where they were).")
+        self._refresh_setup_combo() if hasattr(self, "_refresh_setup_combo") else None
+        self._refresh_operation_stack()
+        self._refresh_parts()
+        self._refresh_scene(reset_camera=False)
+        return new_parts
+
+    def _refresh_fixtures_list(self) -> None:
+        widget = getattr(self, "fixtures_list", None)
+        if widget is None:
+            return
+        widget.clear()
+        for fix in self.fixture_manager.fixtures:
+            tag = " · KEEP OUT" if fix.keep_out else ""
+            tag += " · locked, machine coordinates" if getattr(fix, "locked", False) else ""
+            widget.addItem(f"{fix.fixture_id}: {fix.name} @ {fix.position_mm}{tag}")
+
+    def _load_fixtures(self, items: list) -> None:
+        from dataclasses import fields as _fields
+
+        known = {f.name for f in _fields(WorkholdingFixture)}
+        self.fixture_manager.fixtures = []
+        for item in items:
+            data = {k: v for k, v in dict(item or {}).items() if k in known}
+            for key in ("position_mm", "dimensions_mm"):
+                if key in data:
+                    data[key] = tuple(float(v) for v in data[key])
+            try:
+                self.fixture_manager.add_fixture(WorkholdingFixture(**data))
+            except TypeError:
+                continue
+        self._refresh_fixtures_list()
+
+    def _draw_keep_out_fixtures(self) -> None:
+        """KEEP OUT fixtures drawn in the keep-out colour (a running job's at its place on the machine)."""
+        manager = getattr(self, "fixture_manager", None)
+        for index, fixture in enumerate(getattr(manager, "fixtures", []) or []):
+            if not getattr(fixture, "keep_out", False) or not getattr(fixture, "enabled", True):
+                continue
+            px, py, pz = fixture.position_mm
+            dx, dy, dz = fixture.dimensions_mm
+            if getattr(fixture, "machine_absolute", False):
+                wco = tuple(float(v) for v in self.motion_guard.work_offset())
+                px, py, pz = px - wco[0], py - wco[1], pz - wco[2]
+            box = pv.Box(bounds=(px - dx / 2, px + dx / 2, py - dy / 2, py + dy / 2, pz, pz + max(dz, 0.1)))
+            self.plotter.add_mesh(box, color=theme_color("keepout"), style="wireframe", line_width=2.0,
+                                  name=f"keep-out-fixture-{index}", pickable=False)
+
+    # ------------------------------------------------------------ workflow tabs (v5 Block 2)
+    def _new_workflow_tab(self, then=None):
+        """A new, empty workflow in a new viewport tab (no machine control; its own file and autosave)."""
+        tab = BasiCAMWindow(secondary_host=self)
+        tab.setWindowFlags(Qt.WindowType.Widget)
+        tab._configure_as_secondary()
+        self.secondary_workflows.append(tab)
+        index = self.workflow_tabs.addTab(tab, f"Workflow {len(self.secondary_workflows) + 1}")
+        self.workflow_tabs.setCurrentIndex(index)
+        if then is not None:
+            QTimer.singleShot(0, self, lambda: then(tab))
+        return tab
+
+    def _configure_as_secondary(self) -> None:
+        if hasattr(self, "header_frame"):
+            self.header_frame.hide()  # the main window's header (mode, theme) serves every tab
+        self.set_ui_mode("design")
+        for action in self.menuBar().actions():
+            if action.menu() is not None and action.menu().title() not in WORKFLOW_MENUS:
+                action.setVisible(False)  # Machine, Options, Window and Help belong to the main window
+        for name in ("kill_dock", "terminal", "machine_dock"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.hide()
+        self.statusBar().hide()
+
+    def _close_secondary_session(self) -> None:
+        import shutil
+
+        try:
+            self.session_manager.mark_clean_exit()
+        except Exception:
+            pass
+        shutil.rmtree(self.session_manager.cache_dir, ignore_errors=True)
+
+    def _close_workflow_tab(self, index: int) -> bool:
+        if index <= 0:
+            return False
+        tab = self.workflow_tabs.widget(index)
+        if getattr(tab, "_project_dirty", False):
+            answer = QMessageBox.question(
+                self, "Close workflow",
+                f"{self.workflow_tabs.tabText(index).rstrip(' *')} has unsaved changes. Save it first?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save)
+            if answer == QMessageBox.StandardButton.Cancel:
+                return False
+            if answer == QMessageBox.StandardButton.Save:
+                tab.save_project_bcam()
+                if getattr(tab, "_project_dirty", False):
+                    return False
+        self.workflow_tabs.removeTab(index)
+        if tab in self.secondary_workflows:
+            self.secondary_workflows.remove(tab)
+        tab.close()
+        tab.deleteLater()
+        return True
+
+    def _on_workflow_tab_changed(self, index: int) -> None:
+        self._secondary_tab_current = index > 0
+        if getattr(self, "ui_mode", "design") != "machine":
+            self.cam_tabs_dock.setVisible(index <= 0)  # each workflow tab has its own workflow panels
+        if hasattr(self, "command_actions"):
+            self._apply_machine_visibility()
+
+    def _set_workflow_shortcuts(self, active: bool) -> None:
+        """While another workflow tab is shown, this window's per-workflow shortcuts are off (the tab's own
+        commands take the same keys; two live copies would make every key ambiguous)."""
+        actions = []
+        for action in self.menuBar().actions():
+            menu = action.menu()
+            if menu is not None and menu.title() in WORKFLOW_MENUS:
+                stack = [menu]
+                while stack:
+                    current = stack.pop()
+                    for item in current.actions():
+                        if item.menu() is not None:
+                            stack.append(item.menu())
+                        elif not item.isSeparator():
+                            actions.append(item)
+        for action in actions:
+            saved = action.property("savedShortcut")
+            if not active and not action.shortcut().isEmpty():
+                action.setProperty("savedShortcut", action.shortcut().toString())
+                action.setShortcut(QKeySequence())
+            elif active and saved:
+                action.setShortcut(QKeySequence(str(saved)))
+                action.setProperty("savedShortcut", None)
 
     def _sync_mode_buttons(self) -> None:
         switch = getattr(self, "mode_switch", None)
@@ -4765,6 +5418,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             limit_pins_active=bool(at_rest and status is not None and all_limits_active(status.pins, axes)),
             axes_match=bool(getattr(self, "_axes_match", True)),
             handshake_failed=bool(hs is not None and hs.state == "failed"),
+            setup_mode=self._in_setup_mode(),
         )
 
     def readiness(self, action: str) -> readiness_rules.Readiness:
@@ -4904,6 +5558,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if self._program_running():
             QMessageBox.warning(self, label, "A program is already running.")
             return False
+        if self._in_setup_mode():
+            self._refuse(readiness_rules.Readiness(False, readiness_rules.SETUP_MODE_REASON, "Machine mode"), label)
+            return False
         if self.grbl_controller is None or self.grbl_capabilities is None:
             QMessageBox.warning(self, label, "Connect a GRBL controller first.")
             return False
@@ -4936,9 +5593,39 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.gcode_progress = {"label": label, "start_line": start_line, "acked": 0, "lines": len(program)}
         self.cycle_estimator = None
         self.terminal_core.log("info", f"{label}: streaming {len(program)} lines.")
-        self._stream_next()
+        self._start_job_lock()
+        if self._pump_capable():
+            # v5 Block 2: the pump thread streams; a busy window can no longer starve the controller
+            self.program_pump = ProgramPump(self.grbl_controller, program, prepare=self._prepare_stream_line,
+                                            first_number=start_line)
+            self.program_pump.start()
+        else:
+            self._stream_next()
         self._set_machine_controls()
         return True
+
+    def _pump_capable(self) -> bool:
+        """Real serial controllers (they carry the port lock) stream on the pump thread."""
+        return getattr(self.grbl_controller, "lock", None) is not None and hasattr(self.grbl_controller, "read_lines")
+
+    def _prepare_stream_line(self, code: str) -> str:
+        return scale_feed_line(code, self.stream_feed_scale, machine_max_feed(self.grbl_settings, self.current_machine))
+
+    def _drain_pump(self) -> list[str]:
+        """Window side of the pump: what it received, what it sent, and its end."""
+        pump = self.program_pump
+        for index, text in pump.drain_sent():
+            self.terminal_core.log("command", f"[{self.stream_source_offset + index + 1}] {text}")
+        lines = pump.drain_received()
+        self.stream_index = pump.index
+        if self.gcode_progress is not None:
+            self.gcode_progress["acked"] = self.stream_source_offset + pump.index
+        if pump.done is not None:
+            if pump.error:
+                self.terminal_core.log("error", f"Stream stopped at line {self.stream_source_offset + pump.index + 1}: {pump.error}")
+            done = bool(pump.done)
+            QTimer.singleShot(0, self, lambda: self._finish_stream(done) if self.program_pump is pump else None)
+        return lines
 
     def _stream_next(self) -> None:
         """Send the next non-empty line (F words scaled beyond 200% when the gate allows)."""
@@ -4960,6 +5647,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._finish_stream(True)
 
     def _stream_ack(self, line: str) -> None:
+        if getattr(self, "program_pump", None) is not None:
+            return  # the pump thread handles acknowledgements
         if not getattr(self, "streaming_program", False) or not getattr(self, "stream_waiting", False):
             return
         if line.lower() == "ok":
@@ -4972,6 +5661,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._finish_stream(False)
 
     def _finish_stream(self, completed: bool) -> None:
+        pump = getattr(self, "program_pump", None)
+        if pump is not None:
+            pump.stop()
+            pump.join(0.5)
+            self.stream_index = pump.index
+            self.program_pump = None
         self.program_running = False
         self.streaming_program = False
         self.stream_waiting = False
@@ -4983,9 +5678,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._mark_dirty()  # progress is saved with the project for a resume suggestion
         self.terminal_core.log("info" if completed else "warning", "Program finished." if completed else
                                f"Program stopped; resume is suggested from line {self.gcode_progress.get('acked', 0) + 1}.")
+        if completed or self._pause_state in ("", "paused"):
+            self.background_job = self.background_job and self._machine_busy()
+        self._show_kill_and_terminal_for_mode()
         self._set_machine_controls()
 
     def stop_program_stream(self) -> None:
+        if getattr(self, "program_pump", None) is not None:
+            self.program_pump.stop()
         if self.grbl_controller is not None:
             self._send_realtime(b"!", "Feed hold (!)")
         if getattr(self, "streaming_program", False):
@@ -5037,6 +5737,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._refresh_scene(reset_camera=False)
 
     def _keyboard_machine_active(self) -> bool:
+        if self._in_setup_mode():
+            return False  # v5 Block 1: no keyboard jogging in Setup mode
         if not getattr(self, "keyboard_control_toggle", None) or not self.keyboard_control_toggle.isChecked():
             return False
         if self.keyboard_virtual_box.isChecked():
@@ -5240,6 +5942,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         # the bottom-right corner belongs to the right column, so the terminal ends where the KILL starts
         # (restoreState of an older layout resets this)
         self.setCorner(Qt.Corner.BottomRightCorner, right)
+        if not self._kill_and_terminal_wanted():
+            dock.hide()  # v5 Block 1: Setup mode with no job running has no KILL
+            return
         above = None
         for candidate in (getattr(self, "machine_dock", None), getattr(self, "cam_tabs_dock", None)):
             if candidate is not None and not candidate.isHidden() and not candidate.isFloating() \
@@ -5572,6 +6277,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._redo_stack.clear()
         self._refresh_history_action_states()
         self._mark_dirty()
+        if self._edit_lock_active():
+            QTimer.singleShot(0, self, lambda: self._enforce_job_lock(label))  # checked after the edit
         if hasattr(self, "session_manager"):
             self.session_manager.record_change(1)
             QTimer.singleShot(0, self._autosave_if_due)  # after the edit has been applied
@@ -5907,6 +6614,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         """
         if self.grbl_controller is None:
             return
+        if getattr(self, "program_pump", None) is not None:
+            self.program_pump.stop()  # nothing more is sent after KILL
+        self._pause_state = "" if self._pause_state in ("", "paused") else "failed"
         if getattr(self, "_kill_stage", None) is not None:
             self._send_realtime(b"!", "KILL (repeat): feed hold")
             return
@@ -6408,6 +7118,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _build_header(self) -> QWidget:
         header = QFrame()
         header.setObjectName("header")
+        self.header_frame = header
         layout = QHBoxLayout(header)
         layout.setContentsMargins(18, 12, 18, 12)
         layout.setSpacing(12)
@@ -6431,6 +7142,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         controls.setSizePolicy(policy)
         controls_layout = FlowLayout(controls, spacing=12, align_right=True)
         self.header_controls = controls
+        # v5 Block 2: a job running in the background, shown in Setup mode (one click back to Machine mode)
+        self.background_job_label = QPushButton("")
+        self.background_job_label.setObjectName("backgroundJobButton")
+        self.background_job_label.setToolTip("A job is running on the machine. Click to return to Machine mode.")
+        self.background_job_label.clicked.connect(lambda *_: self.set_ui_mode("machine"))
+        self.background_job_label.hide()
+        controls_layout.addWidget(self.background_job_label)
         layout.addWidget(controls, 1)
         # Setup | Machine slide switch (the "design" layout is shown as Setup)
         self.mode_switch = ToggleSwitch("Setup", "Machine")
@@ -8223,11 +8941,29 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         return panel
 
     def open_part(self) -> None:
+        target = self._open_target("part", "the part")
+        if target is None:
+            return
+        if target == "tab":
+            self._new_workflow_tab(lambda tab: tab.open_part())
+            return
+        if target == "instance":
+            self.import_as_new_instance()
+            return
         paths = self._choose_part_paths("Open part(s) in new workspace")
         if paths:
             self._load_part_paths(paths, replace_workspace=True)
 
     def import_part(self) -> None:
+        target = self._open_target("part", "the part")
+        if target is None:
+            return
+        if target == "tab":
+            self._new_workflow_tab(lambda tab: tab.import_part())
+            return
+        if target == "instance":
+            self.import_as_new_instance()
+            return
         paths = self._choose_part_paths("Import part(s) into current workspace")
         if paths:
             self._load_part_paths(paths, replace_workspace=False)
@@ -8450,6 +9186,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._refresh_scene(reset_camera=False)
 
     def open_stock(self) -> None:
+        target = self._open_target("stock", "the stock")
+        if target is None:
+            return
+        if target == "tab":
+            self._new_workflow_tab(lambda tab: tab.open_stock())
+            return
         extensions = " ".join(f"*{suffix}" for suffix in sorted(SUPPORTED_SUFFIXES))
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -8997,6 +9739,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.jog_pad.set_position(f"X {dx:+.3f}  Y {dy:+.3f}  Z {dz:+.3f} mm ({source})")
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "secondary_host", None) is not None:
+            self._close_secondary_session()
+            super().closeEvent(event)
+            return
+        for tab in list(getattr(self, "secondary_workflows", [])):
+            if not self._close_workflow_tab(self.workflow_tabs.indexOf(tab)):
+                event.ignore()
+                return
         self.save_window_layout()
         app = QApplication.instance()
         if app is not None and getattr(self, "window_fitter", None) is not None:
@@ -9072,6 +9822,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _apply_theme(self) -> None:
         activate_theme(self.settings)
         self.setStyleSheet(self._stylesheet())
+        for tab in getattr(self, "secondary_workflows", []):
+            tab._apply_theme()
         if hasattr(self, "main_kill_button"):
             self.main_kill_button.fit_to_host()  # restyles with the active palette
         if hasattr(self, "manual_cut_tab"):
@@ -9627,6 +10379,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._draw_turning_side_view()
         self._draw_schematic_path()
         self._draw_ghost_tool()
+        self._draw_keep_out_fixtures()
         self._apply_lighting(render=False)
 
         if reset_camera:
@@ -10275,8 +11028,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return program
         changer, table = self._tool_changer_and_table()
         machine_for_aux = getattr(self, "current_machine", None)
-        outputs = machine_for_aux.aux_output_list() if machine_for_aux is not None else [AuxOutput("flood"), AuxOutput("mist")]
-        aux_by_op = {op.name: self._operation_aux(op) for op in ops}
+        outputs = machine_for_aux.aux_output_list() if machine_for_aux is not None else []
+        have = {o.kind for o in outputs}
+        aux_by_op = {op.name: [k for k in self._operation_aux(op) if k in have] for op in ops}
+        for op_name, aux_name in self._missing_operation_aux():
+            self.terminal_core.log("warning", f"{op_name}: {aux_name} is not on this machine; left out of the program.")
         missing = tools_not_loaded(changer, table, [op.tool for op in ops])
         if missing:
             self.terminal_core.log(
@@ -11260,6 +12016,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             setup=self.active_setup if self.setups else None,
             untooled_sketches=[f.name for f in untooled(self.sketch_workflow.features, self.setups)],
         )
+        missing_aux = self._missing_operation_aux()
+        if missing_aux:
+            from types import SimpleNamespace
+
+            items = list(items) + [SimpleNamespace(
+                ready=False, title="Auxiliaries the machine does not have",
+                detail="; ".join(f"{op}: {aux}" for op, aux in missing_aux)
+                + ". They are left out of the program; tick them in Machine settings > Auxiliaries if the machine has them.")]
         dialog = QDialog(self)
         dialog.setWindowTitle("G-code setup checklist")
         make_working_window(dialog)

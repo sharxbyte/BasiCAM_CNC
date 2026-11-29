@@ -166,3 +166,18 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 - [ ] On this PC (including at 125 % / 150 % display scaling) the main window opens maximised, and its bottom edge, status bar and KILL sit above the taskbar.
 - [ ] The **☾ Dark / ☀ Light** switch (top right) changes the whole window, the status bar, the 3D view buttons and the terminal (black text in light mode), only in colour, and is remembered. In light mode the accent is baby blue and the KILL a brighter red.
 - [ ] At this PC's normal and 125 % / 150 % scaling no header text, button or label is cut off or covered; on a narrow window the header controls move to a second row.
+
+## 20. Setup mode, background jobs and pause (v5, air cut first)
+
+- [ ] In Setup mode there is no KILL, no terminal, no Machine menu commands, no keyboard jogging and no Run in the Advanced G-code editor; the workflow tabs reach the bottom of the window.
+- [ ] File > Open part from Machine mode switches to Setup mode.
+- [ ] Start a program, then slide to Setup: the pop-up warns to monitor the machine and offers Keep running / Pause / Cancel; Enter chooses Cancel.
+- [ ] Keep running: the program continues; KILL and the console stay at the bottom right of Setup mode; the status button shows the job and returns to Machine mode; the running job's setup and operations refuse edits. When the job ends, KILL and the console hide.
+- [ ] Pause: the machine stops, the spindle stops, then Z lifts by the Pause retract (Machine settings, default 5 mm), never above the Z limit. Resume in Machine mode turns the spindle on, returns over the point, plunges at the plunge feed and continues from the same line. On a controller without `Ln:` the pause stops the spindle without lifting.
+- [ ] During a background job, open a part: "new viewport tab" opens a separate workflow; "new instance" adds a setup with a red KEEP OUT box where the running job is and places the new part beside it; the motion guard refuses a toolpath into the KEEP OUT.
+- [ ] Opening and importing during a job does not pause or slow the running program.
+
+## 21. Auxiliaries per machine
+
+- [ ] Machine settings > Auxiliaries lists every auxiliary; only ticked ones appear in the Auxiliaries tab, in operations and in the G-code. A machine with none shows the hint and the program has no M7 / M8 / M10.
+- [ ] Manual auxiliary buttons are refused when disconnected, while a program runs and in Setup mode.

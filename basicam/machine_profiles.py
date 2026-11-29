@@ -221,6 +221,7 @@ class MachineProfile:
     spindle_controlled: bool = True
     spindle_reverse: bool = False  # M4 allowed
     spindle_spinup_s: float = 2.0  # dwell after M3 before cutting
+    pause_retract_mm: float = 5.0  # v5 Block 2: Pause lifts the tool this far (never above the Z limit)
 
     def rotary_device(self) -> RotaryDevice | None:
         if not self.rotary_devices:
@@ -228,14 +229,9 @@ class MachineProfile:
         return self.rotary_devices[min(max(self.active_rotary, 0), len(self.rotary_devices) - 1)]
 
     def aux_output_list(self) -> list[AuxOutput]:
-        """Configured auxiliaries; unconfigured machines get only the standard GRBL coolant
-        outputs (M7 / M8), plus air assist on M8 for lasers."""
-        if self.aux_outputs:
-            return list(self.aux_outputs)
-        outputs = [AuxOutput("flood"), AuxOutput("mist")]
-        if self.process in ("laser", "rotary_laser", "laser_lathe"):
-            outputs.append(AuxOutput("air_assist"))
-        return outputs
+        """The auxiliaries ticked in Machine settings > Auxiliaries, and nothing else (v5 Block 3: not every
+        machine has coolant, a dust shoe or fume extraction; nothing is assumed)."""
+        return list(self.aux_outputs or [])
 
     def axis_specs(self) -> list[AxisSpec]:
         if self.axes:
@@ -540,6 +536,15 @@ class MachinesTab(QWidget):
         self.spindle_spinup.setSuffix(" s")
         self.spindle_spinup.setToolTip("Wait this long after switching the spindle on before cutting.")
         form.addRow("Spin-up time", self.spindle_spinup)
+        self.pause_retract = QDoubleSpinBox()
+        self.pause_retract.setRange(0.0, 50.0)
+        self.pause_retract.setSuffix(" mm")
+        self.pause_retract.setToolTip("Pausing a job stops the spindle and lifts the tool this far (never above the Z limit).")
+        form.addRow("Pause retract", self.pause_retract)
+        from basicam.aux_editor import AuxiliariesBox
+
+        self.aux_box = AuxiliariesBox()  # v5 Block 3: only what this machine has
+        form.addRow(self.aux_box)
         self.probe = QCheckBox("Probe present")
         form.addRow("", self.probe)
         self.tool_change = QComboBox()
@@ -774,6 +779,8 @@ class MachinesTab(QWidget):
         self.spindle_controlled.setChecked(bool(getattr(m, "spindle_controlled", True)))
         self.spindle_reverse.setChecked(bool(getattr(m, "spindle_reverse", False)))
         self.spindle_spinup.setValue(float(getattr(m, "spindle_spinup_s", 2.0)))
+        self.pause_retract.setValue(float(getattr(m, "pause_retract_mm", 5.0)))
+        self.aux_box.load(list(getattr(m, "aux_outputs", []) or []))
         self.probe.setChecked(m.probe_present)
         self.tool_change.setCurrentText(m.tool_change_mode)
         self.notes.setPlainText(m.notes)
@@ -863,6 +870,8 @@ class MachinesTab(QWidget):
         m.spindle_controlled = self.spindle_controlled.isChecked()
         m.spindle_reverse = self.spindle_reverse.isChecked()
         m.spindle_spinup_s = self.spindle_spinup.value()
+        m.pause_retract_mm = self.pause_retract.value()
+        m.aux_outputs = self.aux_box.outputs()
         m.probe_present = self.probe.isChecked()
         m.tool_change_mode = self.tool_change.currentText()
         m.notes = self.notes.toPlainText()

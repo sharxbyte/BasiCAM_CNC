@@ -501,8 +501,10 @@ class MotionGuard:
                 continue
             px, py, pz = fixture.position_mm
             dx, dy, dz = fixture.dimensions_mm
-            lo = (px - dx / 2 + wco[0], py - dy / 2 + wco[1], pz + wco[2])
-            hi = (px + dx / 2 + wco[0], py + dy / 2 + wco[1], pz + dz + wco[2])
+            # v5 Block 2: a running job's KEEP OUT is stored in machine coordinates (absolute in the workspace)
+            off = (0.0, 0.0, 0.0) if getattr(fixture, "machine_absolute", False) else wco
+            lo = (px - dx / 2 + off[0], py - dy / 2 + off[1], pz + off[2])
+            hi = (px + dx / 2 + off[0], py + dy / 2 + off[1], pz + dz + off[2])
             kind = "keepout" if getattr(fixture, "keep_out", False) else "fixture"
             out.append(Obstacle(fixture.name, lo, hi, kind))
         return out

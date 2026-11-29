@@ -1,7 +1,8 @@
 # BasiCAM CNC feature outline
 
 Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks), roadmap v3
-(11 pre-release fixes) and roadmap v4 (12 machine-operation fixes), and the safety boundaries it keeps.
+(11 pre-release fixes), roadmap v4 (12 machine-operation fixes) and roadmap v5 (Setup / Machine split, background
+jobs, machine auxiliaries), and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
@@ -16,7 +17,7 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 - One readiness gate decides every send to the controller (buttons, menu, pad, keyboard, console, preflight, programs); refusals always give the reason.
 - BasiCAM never turns the controller's hard or soft limits off: the console refuses `$21=0` and `$20=0`; `$5` (limit-pin inversion) changes only through the guided limit-switch test, which then proves every switch again.
 - At a limit, a move may stay there or move away; it may never move further into the limit (hard and soft).
-- One KILL per window that can move the machine, large and red at its bottom right, never hidden (on the main window beside the terminal, under the right-hand panel); those windows are non-modal and Ctrl+Shift+K works from every window.
+- One KILL per window that can move the machine, large and red at its bottom right, never hidden (on the main window beside the terminal, under the right-hand panel). Setup mode cannot move the machine (the gate refuses every motion, spindle, stream and auxiliary request there) and so shows no KILL, except while a job runs in the background or a pause is not yet confirmed stopped and lifted; those windows are non-modal and Ctrl+Shift+K works from every window.
 - Each axis's two ends come from homing ($23 / $27 / $130-$132 and the home position); a move is refused only toward the end it would reach, and only moves away are allowed while a limit switch reads pressed.
 - The manual cut tab checks every typed move live with the motion guard and sends one simultaneous G1 move; it cannot override limits or keep-outs.
 
@@ -48,7 +49,8 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 | Kinematics | `kinematics.py` | Forward / inverse kinematics for 3-axis, 4th axis, table-table, head-table, lathe, live tooling, U/V taper; 3+2 frames |
 | Motion guard | `motion_guard.py` | Tool-envelope checks for moves and programs (HARD / KEEPOUT / COLLISION / SOFT), multi-axis joint moves, tool changes |
 | Tool changers | `tool_changer.py` | Changer types, pockets, tool table, change blocks (T/M6 + G43 or M0) |
-| Auxiliaries and usage | `auxiliaries.py`, `usage_tracking.py` | Air, gas, coolant, fluid, water, vacuum, dust, fumes; consumable counters and maintenance thresholds |
+| Auxiliaries and usage | `auxiliaries.py`, `aux_editor.py`, `usage_tracking.py` | Air, gas, coolant, fluid, water, vacuum, dust, fumes, set per machine (only those ticked in Machine settings exist anywhere); consumable counters and maintenance thresholds |
+| Background jobs | `background_job.py`, `program_pump.py` | Keep running in the background / pause with retract and exact-line resume; streaming on its own thread; workflow tabs; running-job KEEP OUT instance |
 | 2D cutting | `process_params.py`, `cut_features.py` | Cut charts, kerf compensation, safe leads, tabs / micro-joints, pierces, flash cutting, cut order, taper, beam checks |
 | Rotary | `rotary_devices.py`, `wrapping.py`, `job_type.py` | Rotary devices, wrapped and indexed work, flat / round / on a 3D object |
 | Nesting | `nesting.py` | True-shape bottom-left nesting with part-in-hole, rotation toggle, grain lock, groups |

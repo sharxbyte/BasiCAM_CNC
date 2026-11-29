@@ -335,6 +335,7 @@ class AdvancedEditorWindow(QDialog):
         self.blocked_reason = ""
         layout = QVBoxLayout(self)
         bar = QHBoxLayout()
+        self.run_controls: list[QPushButton] = []  # v5 Block 1: only in Machine mode
         for label, slot, tip in (
             ("Open file...", self.open_file, "Load a G-code file; it is checked by the motion guard."),
             ("Load generated", self.load_generated, "Generate the program from the operations and load it."),
@@ -346,6 +347,8 @@ class AdvancedEditorWindow(QDialog):
             button.setToolTip(tip)
             button.clicked.connect(slot)
             bar.addWidget(button)
+            if slot in (self.run_program, self.stop_program):
+                self.run_controls.append(button)
         layout.addLayout(bar)
         find_row = QHBoxLayout()
         self.find_box = QLineEdit()
@@ -383,8 +386,16 @@ class AdvancedEditorWindow(QDialog):
     def program_map(self) -> ProgramMap:
         return parse_program(self.program_text())
 
+    def machine_mode(self) -> bool:
+        in_setup = getattr(self.host, "_in_setup_mode", None)
+        return not in_setup() if callable(in_setup) else True
+
     def update_lock(self) -> None:
-        """No edits while a program runs, until the machine and spindle are stopped."""
+        """No edits while a program runs, until the machine and spindle are stopped. Run / Stop show
+        only while the main window is in Machine mode (Setup mode cannot control the machine)."""
+        for button in self.run_controls:
+            if button.isHidden() == self.machine_mode():
+                button.setVisible(self.machine_mode())
         locked = self.host._program_running() or not self.host._machine_and_spindle_stopped()
         if self.editor.isReadOnly() != locked:
             self.editor.setReadOnly(locked)
@@ -469,9 +480,10 @@ class AdvancedEditorWindow(QDialog):
             menu.addAction("Preview beginning here"): lambda: self.preview(start, None),
             menu.addAction("Preview highlighted only"): lambda: self.preview(start, end),
             menu.addAction("Delete prior operations"): lambda: self.delete_prior(start),
-            menu.addAction("Resume code here"): lambda: self.resume_here(start),
-            menu.addAction("Export highlighted section"): lambda: self.export_section(start, end),
         }
+        if self.machine_mode():
+            actions[menu.addAction("Resume code here")] = lambda: self.resume_here(start)
+        actions[menu.addAction("Export highlighted section")] = lambda: self.export_section(start, end)
         chosen = menu.exec(self.editor.viewport().mapToGlobal(pos))
         if chosen in actions:
             actions[chosen]()

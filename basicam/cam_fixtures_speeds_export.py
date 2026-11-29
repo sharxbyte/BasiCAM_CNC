@@ -23,6 +23,8 @@ class WorkholdingFixture:
     clearance_margin_mm: float = 3.0
     enabled: bool = True
     keep_out: bool = False  # marked "keep out": the tool envelope may never enter it
+    locked: bool = False  # v5 Block 2: a running job's KEEP OUT; cannot be moved or edited
+    machine_absolute: bool = False  # position / size are machine coordinates (not work coordinates)
 
 
 @dataclass

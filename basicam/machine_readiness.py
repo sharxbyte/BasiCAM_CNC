@@ -16,7 +16,10 @@ from dataclasses import dataclass
 HOMING_ALARMS = {"grblhal": {11}, "fluidnc": {14}, "grbl": set()}
 
 ACTIONS = ("kill", "hold", "resume", "unlock", "home", "verify", "preflight", "preflight_jog", "jog", "spindle",
-           "console_motion", "console_setting", "stream", "limit_test")
+           "console_motion", "console_setting", "stream", "limit_test", "aux")
+# v5 Block 1: Setup mode never starts anything on the machine; KILL and feed hold always work there
+SETUP_MODE_ALLOWED = frozenset({"kill", "hold"})
+SETUP_MODE_REASON = "Switch to Machine mode to control the machine."
 
 
 @dataclass
@@ -34,6 +37,7 @@ class ReadinessContext:
     limit_pins_active: bool = False  # a limit input reads active at rest
     axes_match: bool = True  # controller axes cover the machine profile
     handshake_failed: bool = False
+    setup_mode: bool = False  # v5 Block 1: the main window is in Setup mode
 
 
 @dataclass
@@ -72,6 +76,8 @@ def machine_readiness(action: str, ctx: ReadinessContext) -> Readiness:
         return Readiness(False, "No controller is connected.", "Connect")
     if action == "kill":
         return OK
+    if ctx.setup_mode and action not in SETUP_MODE_ALLOWED:
+        return Readiness(False, SETUP_MODE_REASON, "Machine mode")
     if not ctx.identified:
         if ctx.handshake_failed:
             return Readiness(False, "The controller did not answer like GRBL, grblHAL or FluidNC.", "Test connection")
@@ -95,6 +101,10 @@ def machine_readiness(action: str, ctx: ReadinessContext) -> Readiness:
     if action == "limit_test":
         if state in ("run", "jog", "home"):
             return Readiness(False, "Stop the machine first.", "Wait")
+        return OK
+    if action == "aux":  # auxiliaries switched by hand (v5 Block 3)
+        if in_alarm(ctx):
+            return Readiness(False, "The controller is in alarm.", "Unlock")
         return OK
     if action == "console_setting":
         if state in ("run", "jog", "home"):
