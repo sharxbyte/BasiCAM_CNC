@@ -7,7 +7,7 @@ kill sequence (feed hold, soft reset, spindle and beam off).
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import QBoxLayout, QHBoxLayout, QPushButton, QWidget
+from PySide6.QtWidgets import QBoxLayout, QHBoxLayout, QPushButton, QSizePolicy, QWidget
 
 from basicam.theme import color
 
@@ -21,12 +21,18 @@ class KillButton(QPushButton):
     MARGIN = 6
 
     def __init__(self, on_kill, host: QWidget, parent: QWidget | None = None, overlay: bool = False,
-                 reserve=None) -> None:
+                 reserve=None, fill: bool = False) -> None:
         """``overlay``: the button is a child of ``host`` placed at its bottom-right corner itself
         (layouts such as a status bar cannot squeeze it); ``reserve(height, width)`` is called on every fit so
-        the host can keep that much room free at the bottom right (the main window's status bar)."""
+        the host can keep that much room free at the bottom right (the main window's status bar).
+        ``fill``: the button fills the space its layout gives it (the main window's KILL dock, as tall as the
+        terminal and as wide as the panels above it)."""
         super().__init__("KILL", host if overlay else parent)
         self.overlay = overlay
+        self.fill = fill
+        if fill:
+            self.setMinimumSize(*MIN_SIZE)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.reserve = reserve
         self.setObjectName("killButton")
         self.setAutoDefault(False)
@@ -49,7 +55,15 @@ class KillButton(QPushButton):
         height = max(MIN_SIZE[1], int(round(self.host.height() * FRACTION)))
         return width, height
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        if self.fill:
+            self._restyle(self.width(), self.height())
+
     def fit_to_host(self) -> None:
+        if self.fill:
+            self._restyle(max(self.width(), MIN_SIZE[0]), max(self.height(), MIN_SIZE[1]))
+            return
         width, height = self.target_size()
         self.setFixedSize(width, height)
         if self.reserve is not None:
@@ -57,15 +71,19 @@ class KillButton(QPushButton):
         if self.overlay:
             self.move(self.host.width() - width - self.MARGIN, self.host.height() - height - self.MARGIN)
             self.raise_()
+        self._restyle(width, height)
+
+    def _restyle(self, width: int, height: int) -> None:
         font_px = max(14, min(int(height * 0.4), int(width * 0.22)))
         red = color("kill")
+        r, g, b = (int(red[i:i + 2], 16) for i in (1, 3, 5))
         self.setStyleSheet(
             f"QPushButton#killButton {{ background-color: {red}; color: #ffffff; border: 2px solid #ffffff;"
-            f" border-radius: 6px; font-weight: 900; font-size: {font_px}px; letter-spacing: 2px; }}"
+            f" border-radius: 6px; font-weight: 900; font-size: {font_px}px; letter-spacing: 2px; padding: 0; }}"
             f"QPushButton#killButton:hover {{ border: 3px solid #ffffff; }}"
-            f"QPushButton#killButton:pressed {{ background-color: #a11d1d; }}"
-            "QPushButton#killButton:disabled { background-color: rgba(214, 40, 40, 0.45);"
-            " color: rgba(255, 255, 255, 0.7); border: 2px solid rgba(255, 255, 255, 0.4); }"
+            f"QPushButton#killButton:pressed {{ background-color: rgb({r * 3 // 4}, {g * 3 // 4}, {b * 3 // 4}); }}"
+            f"QPushButton#killButton:disabled {{ background-color: rgba({r}, {g}, {b}, 0.7);"
+            " color: rgba(255, 255, 255, 0.8); border: 2px solid rgba(255, 255, 255, 0.5); }"
         )
 
 

@@ -64,6 +64,8 @@ TOKENS: dict[str, str] = {
     "code_mark": "#2a3a20",
     "terminal_command": "#7fb7ff",
     "terminal_response": "#9fd8a8",
+    "terminal_text": "#e4e9e5",
+    "accent_text": "#c2df54",  # accent used as text colour (must read on the panel colour)
 }
 
 # v4 Block 7: the light palette (same token names). Red only for error, keepout and kill.
@@ -74,13 +76,13 @@ LIGHT_TOKENS: dict[str, str] = {
     "line": "#c3cbc6",
     "text": "#1c2422",
     "muted": "#5d6966",
-    "accent": "#5a7a0f",
+    "accent": "#8ecdf2",
     "viewport_bg": "#eef1ee",
     "face": "#9aa3a6",
     "edge": "#4f5a5d",
     "edge_hidden": "#a8b1b3",
-    "highlight": "#0a7fbf",
-    "selection": "#5a7a0f",
+    "highlight": "#00968f",
+    "selection": "#1f7fc4",
     "grid": "#c9d1cd",
     "grid_label": "#6b7775",
     "origin": "#1c2422",
@@ -90,31 +92,33 @@ LIGHT_TOKENS: dict[str, str] = {
     "toolpath_cut": "#e07b00",
     "toolpath_rapid": "#7b4fd6",
     "sim_marker": "#038a6b",
-    "tool": "#5a7a0f",
+    "tool": "#1f7fc4",
     "reference": "#7c8a8e",
     "ok": "#2f8f3e",
     "warning": "#a87b00",
     "error": "#d63333",
     "keepout": "#d63333",
-    "kill": "#d62828",
+    "kill": "#ff1a1a",  # brighter on the light background
     "sketch_defined": "#1c2422",
     "sketch_underdefined": "#a87b00",
     "header": "#e4e9e3",
     "input": "#ffffff",
     "disabled_text": "#9aa4a1",
     "disabled_line": "#d3d9d5",
-    "on_accent": "#ffffff",
-    "accent_hover": "#6e9314",
-    "badge_line": "#8aa35a",
-    "selected_row": "#dfe8d6",
+    "on_accent": "#0b2a3d",
+    "accent_hover": "#a9dcf7",
+    "badge_line": "#6fb3db",
+    "selected_row": "#d9eefb",
     "gutter": "#e8ece7",
     "code_g": "#1f5fbf",
     "code_m": "#7b3fa8",
     "code_feed": "#b35c00",
     "code_tool": "#0b7f66",
-    "code_mark": "#dcebc6",
-    "terminal_command": "#1f5fbf",
-    "terminal_response": "#2f7a3e",
+    "code_mark": "#d9eefb",
+    "terminal_command": "#000000",
+    "terminal_response": "#000000",
+    "terminal_text": "#000000",  # console text is black in light mode
+    "accent_text": "#14659e",
 }
 # Colour-blind light variant: Okabe-Ito, with the yellow replaced where it would vanish on white.
 COLORBLIND_LIGHT_TOKENS: dict[str, str] = {
@@ -123,6 +127,8 @@ COLORBLIND_LIGHT_TOKENS: dict[str, str] = {
     "sketch_underdefined": "#8a6d00",
     "accent": "#0072B2",
     "accent_hover": "#1683c4",
+    "on_accent": "#ffffff",
+    "accent_text": "#0072B2",
 }
 THEMES = ("dark", "light")
 
@@ -142,6 +148,7 @@ COLORBLIND_TOKENS: dict[str, str] = {
     "keepout": "#D55E00",
     "sketch_underdefined": "#F0E442",
     "accent": "#F0E442",
+    "accent_text": "#F0E442",
     "tool": "#56B4E9",
 }
 
@@ -244,7 +251,8 @@ def _sync_legacy() -> None:
             "red": ACTIVE["error"],
             "error": ACTIVE["error"],
             **{key: ACTIVE[key] for key in ("header", "input", "disabled_text", "disabled_line", "on_accent",
-                                            "accent_hover", "badge_line", "selected_row")},
+                                            "accent_hover", "badge_line", "selected_row", "accent_text",
+                                            "terminal_text")},
         }
     )
 

@@ -9,8 +9,8 @@ at your own risk. See [Terms of use](TERMS_OF_USE.md) and [License](LICENSE).
 
 ## Development status
 
-- Version: 1.1.0 (2026-11-29). Roadmaps v1 (13 blocks), v2 (23), v3 (11) and v4 (12 machine-operation fixes) complete.
-- Last change (1.1.0): preflight works right after a real home; limit locks only toward the end an axis is at (ends measured by homing); one large red KILL per machine window; square jog pad with Y+ at the bottom and X/Y / Z home buttons; safer jog feeds; spindle controls and a preflight spindle test; light theme; Machine mode with a guarded Manual cut tab; no duplicate controls; the main window always fits above the taskbar. 279 tests.
+- Version: 1.1.1 (2026-11-29). Roadmaps v1 (13 blocks), v2 (23), v3 (11) and v4 (12 machine-operation fixes) complete.
+- Last change (1.1.1): window polish: KILL beside the terminal under the right-hand panel (no full-width bottom row); Setup / Machine and Dark / Light slide switches; Open part only in File, Donate in the new Help menu; light theme in baby blue with black console text and a brighter KILL; every panel, the status bar and the 3D view buttons follow the theme; bold text on buttons and labels; the header wraps instead of cutting text off. Before that (1.1.0): preflight works right after a real home; limit locks only toward the end an axis is at (ends measured by homing); one large red KILL per machine window; square jog pad with Y+ at the bottom and X/Y / Z home buttons; safer jog feeds; spindle controls and a preflight spindle test; light theme; Machine mode with a guarded Manual cut tab; no duplicate controls; the main window always fits above the taskbar. 279 tests.
 - Open items: none from the roadmap. Quarantined: none.
 - **Not yet run against a real machine.** Use `docs/hardware_test.md` for the first session and verify all generated G-code independently.
 
@@ -19,6 +19,7 @@ at your own risk. See [Terms of use](TERMS_OF_USE.md) and [License](LICENSE).
 - **Import**: STEP and IGES (exact B-rep), STL (converted to solids when watertight; flat areas grouped into faces), DXF and DWG linework, SLDPRT on Windows with SolidWorks installed. The first part goes to 0,0,0 at its bounding-box corner (**Keep file coordinates** keeps the file's position); later parts are placed beside the existing ones. Several parts can be opened at once, with one material and thickness for all or a list per part. Box selection takes whole faces. **File > Export part...** writes STL or STEP.
 - **Stock and materials**: block, sheet, plate, bar and tube stock (**Stock...**); a material library (Tool inventory > Materials). **Tools > Nest parts on the stock...** nests parts true-shape on sheets (part-in-hole, spacing 2 x kerf by default, rotation off unless allowed, grain lock, separate stocks per material).
 - **Windows**: the main window opens maximised and always fits above the taskbar (also at 125 % / 150 % scaling); every window fits the screen it opens on, can be resized (long forms scroll, Save / OK stay visible) and remembers its size.
+- **Sessions**: file dialogs open in the folder you last used for that kind of file, kept across versions. The first start of a new version uses the new default window layout instead of an older saved one. `BasiCAM CNC.exe --fresh-session` (or `python -m basicam --fresh-session`) also starts without the saved mode and crash-recovery cache; remembered folders, machines, tools and settings stay.
 - **View**: Shaded, Unshaded solid, Transparent shaded, Hidden lines and Wireframe; **Lighting...**; colour-blind palette. Red is reserved for errors and keep-out geometry (jaws, chuck faces).
 - **Sketch** (see `docs/sketching.md`): SolidWorks-style drawing with rubber-band previews, line chaining, typed lengths and screen-distance snapping; snapping to a model vertex defines the point there. Point, line, rectangle, circle, arc, spline, slot, polygon, centerline. Relations panel with glyphs, drag to explore, **Smart Dimension (D)** with arithmetic, and Trim, Extend, Offset, Mirror, Fillet, Chamfer, Convert Entities, Move/Copy and Fully Define.
 - **Operations**: tools only on fully defined sketches that pass Check Sketch. Pocket (around islands), Profile (inside / outside / on), Trace, Drill (pecks), Engrave, and **Assign tool...** on a surface, which builds a toolpath sketch outside the surface (stepover 60% of the tool, rounded away from the material, rough then 3-axis finish).
@@ -90,7 +91,7 @@ At first start-up BasiCAM asks whether you are a new user. **Yes** turns on Begi
 
 ## First workflow
 
-1. **Open part** (or Import part), then create or import stock under the stock setup.
+1. **File > Open part** (or Import part), then create or import stock under the stock setup.
 2. Choose your machine in the Machine dock (add it under **Tool inventory > Machines** first).
 3. In **Sketch**, start a sketch on a plane or face, draw the profiles, then dimension and anchor them until nothing is yellow.
 4. In **Operations**, pick a tool, set depth and entry, select the sketch as the target and **Add operation to stack**. Use **Trace curved face...** for 3-axis surfaces.
@@ -100,7 +101,7 @@ At first start-up BasiCAM asks whether you are a new user. **Yes** turns on Begi
 
 ## Machine control
 
-Switch to **Machine** mode (top of the window): the machine panel sits on the right, the terminal at the bottom and the large preview in the middle; **Design** brings back the project, sketch and operation panels. Connect, wait for identification, home (or confirm the position), then complete the preflight. The header shows Disconnected / Connected - not homed / Connected - ready / RUNNING / ALARM n; alarms and errors are logged with timestamps and a plain-language description. A soft reset is not an emergency stop: use the machine's physical E-stop.
+Slide the **Setup / Machine** switch (top of the window) to **Machine**: the machine panel sits on the right, the terminal at the bottom and the large preview in the middle; **Setup** brings back the project, sketch and operation panels. Connect, wait for identification, home (or confirm the position), then complete the preflight. The header shows Disconnected / Connected - not homed / Connected - ready / RUNNING / ALARM n; alarms and errors are logged with timestamps and a plain-language description. A soft reset is not an emergency stop: use the machine's physical E-stop.
 
 
 **Machine menu**: Machine inventory, Load last machine, Connect / Disconnect, **Ports...** (lists every serial port with its USB chip, VID:PID and serial number and refreshes when a board is plugged in; Test, Use for this machine, Connect), **Test connection** (identifies the firmware, options, axes, state and limit pins without sending motion), **Reset connection** (closes and reopens the port; the position must be verified again) and **Manual controller**. Jog, home, hold and resume stay disabled until a controller is connected and identified.
@@ -121,7 +122,7 @@ Switch to **Machine** mode (top of the window): the machine panel sits on the ri
 
 **Preflight**: after the position is verified (homing counts, however long it takes) the preflight window opens beside the main window (the console and DRO stay usable). It has the jog pad, Home, Unlock, Feed hold, the arrow flips, a **Spindle test** (3 s at low speed) and its KILL, and shows each axis's machine position and limit input. Jog each axis a short way to check it moves freely, look that the workspace is clear, then tick each item to enable normal jogs, the spindle and programs.
 
-**Theme**: **☀ Light** / **☾ Dark** at the top right switches the whole window, the 3D view and the terminal.
+**Theme**: the **☾ Dark / ☀ Light** switch at the top right changes only the colours (layout, sizes and fonts stay the same) of the whole window, the 3D view and the terminal. **Help** holds the terms of use and license, the GitHub link and **Donate**.
 ## Tests
 
 `python -m unittest discover tests` runs the suite; Qt tests use `QT_QPA_PLATFORM=offscreen`. `python tools/ui_audit.py --fire` checks UI wiring (not bundled). `docs/hardware_test.md` is the manual hardware checklist.
@@ -160,5 +161,5 @@ Maintainer steps: `docs/code_signing.md`.
 
 This program will not transfer any information to other networked systems unless specifically
 requested by the user or the person installing or operating it. It talks only to the machine
-controller you connect over the serial port; the GitHub and Donate links open in your web browser
+controller you connect over the serial port; the GitHub and Donate links (Help menu) open in your web browser
 only when you click them.

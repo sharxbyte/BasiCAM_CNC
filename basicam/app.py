@@ -81,6 +81,11 @@ from basicam.machine_profiles import RotaryDeviceDialog
 from basicam.tool_changer import ToolChanger, ToolTable, tool_change_block, tools_not_loaded
 from basicam.about import APP_VERSION, show_terms_dialog
 from basicam.kill_button import KillButton
+from basicam.toggle_switch import ToggleSwitch
+from basicam.flow_layout import FlowLayout
+from basicam.project_bundle import default_session_cache
+from basicam.session_state import (fresh_session_requested, remember as remember_dir, reset_for_fresh_session,
+                                   reset_for_version, start_dir)
 from basicam.manual_cut import CutValues, ManualCutTab, cut_lines
 from basicam.jog_pad import capped_feeds
 from basicam.auxiliaries import AUX_KINDS, AuxOutput, aux_lines, default_aux_for, missing_required
@@ -726,21 +731,23 @@ class WorkspaceBundleMixin:
 
     def save_project_bcam_as(self) -> None:
         safe_name = re.sub(r'[\\/:*?"<>|]+', "_", self.project_name_label.text().strip()) or "Untitled job"
-        start = self.current_bcam_path or (Path.home() / f"{safe_name}.bcam")
+        start = self.current_bcam_path or start_dir(self.settings, "project", f"{safe_name}.bcam")
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Project Bundle", str(start), "BasiCAM Bundle (*.bcam);;All Files (*)"
         )
         if not file_path:
             return
+        remember_dir(self.settings, "project", file_path)
         self._write_project(file_path)
 
     def open_project_bcam(self) -> None:
-        start_dir = str(self.current_bcam_path.parent if self.current_bcam_path else Path.home())
+        folder = str(self.current_bcam_path.parent if self.current_bcam_path else start_dir(self.settings, "project"))
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Open Project Bundle", start_dir, "BasiCAM Bundle (*.bcam);;All Files (*)"
+            self, "Open Project Bundle", folder, "BasiCAM Bundle (*.bcam);;All Files (*)"
         )
         if not file_path:
             return
+        remember_dir(self.settings, "project", file_path)
         try:
             snapshot = load_bcam_bundle(file_path)
             self.apply_workspace_snapshot(snapshot)
@@ -785,10 +792,10 @@ class CamWorkspaceTabsMixin:
         self.cam_tabs = QTabWidget(self)
         self.cam_tabs.setUsesScrollButtons(True)  # many tabs scroll instead of widening the window (v4 Block 11)
         self.cam_tabs.tabBar().setExpanding(False)
-        self.cam_tabs.addTab(self._build_tools_speeds_tab(), "Tools & Speeds")
-        self.cam_tabs.addTab(self._build_fixtures_envelope_tab(), "Fixtures & Envelope")
-        self.cam_tabs.addTab(self._build_sim_post_tab(), "Sim & Post")
-        self.cam_tabs.addTab(self._build_setup_export_tab(), "Setup & Export")
+        self.cam_tabs.addTab(self._build_tools_speeds_tab(), "Tools && Speeds")
+        self.cam_tabs.addTab(self._build_fixtures_envelope_tab(), "Fixtures && Envelope")
+        self.cam_tabs.addTab(self._build_sim_post_tab(), "Sim && Post")
+        self.cam_tabs.addTab(self._build_setup_export_tab(), "Setup && Export")
 
         self.cam_tabs_dock = QDockWidget("CAM Workflows", self)
         self.cam_tabs_dock.setObjectName("CamWorkflowsDock")
@@ -1301,9 +1308,11 @@ class CamWorkspaceTabsMixin:
         if prepared is None:
             return
         gcode_text, _settings = prepared
-        out_dir = QFileDialog.getExistingDirectory(self, "Select CAM Export Folder", str(Path.home()))
+        out_dir = QFileDialog.getExistingDirectory(self, "Select CAM Export Folder",
+                                                   start_dir(self.settings, "cam_package"))
         if not out_dir:
             return
+        remember_dir(self.settings, "cam_package", out_dir)
         segs = list(self.toolpath_player.segments)
         paths = self.export_full_cam_package(out_dir, gcode_text=gcode_text, segments=segs)
         self.setup_sheet_preview.setPlainText(
@@ -1313,6 +1322,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings("BasiCAM", "BasiCAM CNC")
+        # an older version's window layout is not reused; a fresh-session start (test launches) also drops
+        # the mode and the recovery cache. Remembered folders (paths/*) always stay.
+        reset_for_version(self.settings, APP_VERSION)
+        if fresh_session_requested():
+            reset_for_fresh_session(self.settings, default_session_cache())
         activate_theme(self.settings)
         self._sync_terminal_colors()
         set_dwg_converter(str(self.settings.value("import/dwg_converter", "") or ""))
@@ -1638,18 +1652,32 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._apply_machine_visibility()
         self._set_machine_controls()  # menu commands start disabled until a controller is identified
         self.statusBar().showMessage("Ready")
-        # v4 Block 3: the window's one KILL, bottom right, red, a tenth of the window each way
-        self.main_kill_button = KillButton(self._kill_machine, host=self, overlay=True,
-                                           reserve=self._reserve_kill_space)
+        # The window's one KILL: a fixed dock at the bottom right, below the right-hand panels (which reach
+        # down to its top) and beside the terminal (same height); it never takes a whole row.
+        self.kill_dock = QDockWidget("KILL", self)
+        self.kill_dock.setObjectName("KillDock")
+        self.kill_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self.kill_dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.kill_dock.setTitleBarWidget(QWidget(self.kill_dock))
+        self.kill_dock.toggleViewAction().setVisible(False)
+        holder = QWidget()
+        holder_layout = QVBoxLayout(holder)
+        holder_layout.setContentsMargins(4, 4, 4, 4)
+        self.main_kill_button = KillButton(self._kill_machine, host=holder, parent=holder, fill=True)
+        holder_layout.addWidget(self.main_kill_button)
+        self.kill_dock.setWidget(holder)
+        self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.kill_dock)
         self.main_kill_button.setEnabled(False)
-        self.main_kill_button.show()
         self.kill_button = self.main_kill_button  # v4 Block 3: the one KILL is the window's bottom-right one
+        self.terminal.installEventFilter(self)  # the KILL follows the terminal's height
+        for panel in (self.machine_dock, self.cam_tabs_dock, self.terminal):
+            panel.visibilityChanged.connect(self._queue_place_kill_dock)
+            panel.topLevelChanged.connect(self._queue_place_kill_dock)
+        self._place_kill_dock()
         self.kill_shortcut = QShortcut(QKeySequence(KILL_SHORTCUT), self)
         self.kill_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)  # works from every BasiCAM window
         self.kill_shortcut.activated.connect(self._kill_machine)
-        self.statusBar().setStyleSheet(
-            f"background:{COLORS['panel']};color:{COLORS['muted']};padding:5px 10px"
-        )
 
     def _load_tool_inventory(self) -> list[ToolDefinition]:
         tools = None
@@ -2156,16 +2184,6 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.command_actions.clear()
         self.default_shortcuts: dict[str, str] = {}
         file_menu = self.menuBar().addMenu("File")
-        help_menu = file_menu.addMenu("Help")
-        repo_action = QAction("GitHub Repository", self)
-        repo_action.triggered.connect(
-            lambda: QDesktopServices.openUrl(QUrl("https://github.com/sharxbyte/BasiCAM_CNC"))
-        )
-        help_menu.addAction(repo_action)
-        terms_action = QAction("Terms of Use and License...", self)
-        terms_action.triggered.connect(lambda: setattr(self, "_terms_dialog", show_terms_dialog(self)))
-        help_menu.addAction(terms_action)
-        file_menu.addSeparator()
 
         self.open_bcam_action.setShortcut(QKeySequence("Ctrl+Alt+O"))
         for project_action in (self.open_bcam_action, self.save_bcam_action, self.save_bcam_as_action):
@@ -2318,7 +2336,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._add_command(view_menu, "work_axes", "Assign work axes...", "", self._show_axes_assignment)
 
         window_menu = self.menuBar().addMenu("Window")
-        self._add_command(window_menu, "design_mode", "Design mode", "", lambda *_: self.set_ui_mode("design"))
+        self._add_command(window_menu, "design_mode", "Setup mode", "", lambda *_: self.set_ui_mode("design"))
         self._add_command(window_menu, "machine_mode", "Machine mode", "", lambda *_: self.set_ui_mode("machine"))
         window_menu.addSeparator()
         window_menu.addAction(self.terminal.toggleViewAction())
@@ -2328,6 +2346,21 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.terminal_collapse_action.toggled.connect(self._toggle_terminal_collapsed)
         window_menu.addAction(self.terminal_collapse_action)
 
+        help_menu = self.menuBar().addMenu("Help")
+        self.help_menu = help_menu
+        terms_action = QAction("Terms of Use and License...", self)
+        terms_action.triggered.connect(lambda: setattr(self, "_terms_dialog", show_terms_dialog(self)))
+        help_menu.addAction(terms_action)
+        repo_action = QAction("GitHub Repository", self)
+        repo_action.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://github.com/sharxbyte/BasiCAM_CNC"))
+        )
+        help_menu.addAction(repo_action)
+        help_menu.addSeparator()
+        self.donate_action = QAction("Donate...", self)
+        self.donate_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl("https://paypal.me/sharxbyte")))
+        help_menu.addAction(self.donate_action)
+
     def _copy_note(self) -> None:
         QApplication.clipboard().setText(self.note_editor.toPlainText())
 
@@ -2335,7 +2368,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.note_editor.insertPlainText(QApplication.clipboard().text())
 
     def _build_machine_dock(self) -> None:
-        self.machine_dock = QDockWidget("Machine & Console", self)
+        self.machine_dock = QDockWidget("Machine && Console", self)
         self.machine_dock.setObjectName("machineConsoleDock")
         self.machine_dock.setAllowedAreas(
             Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
@@ -2553,7 +2586,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         )
         tabs.addTab(self.console_view, "Console")
         tabs.addTab(self._scroll_wrap(self._build_tool_table_panel()), "Tool table")
-        tabs.addTab(self._scroll_wrap(self._build_aux_usage_panel()), "Auxiliaries & usage")
+        tabs.addTab(self._scroll_wrap(self._build_aux_usage_panel()), "Auxiliaries && usage")
 
         self.machine_timer = QTimer(self)
         self.machine_timer.setInterval(100)
@@ -4297,7 +4330,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.terminal.takeover(bool(machine_dock_visible))
 
     # ------------------------------------------------------------ Design / Machine mode (v4 Block 8)
-    MODE_HIDDEN_IN_MACHINE = ("through_toggle", "measure_button", "measure_result", "open_part_button")
+    MODE_HIDDEN_IN_MACHINE = ("through_toggle", "measure_button", "measure_result")
 
     def set_ui_mode(self, mode: str) -> None:
         """Switch the main window's layout. Never disconnects, stops a program or changes the project."""
@@ -4322,7 +4355,6 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if machine and not restored:
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.machine_dock)
             self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.terminal)
-            self.resizeDocks([self.machine_dock], [max(460, self.width() // 3)], Qt.Orientation.Horizontal)
         elif not machine and not restored:
             self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.machine_dock)
             self.machine_dock.hide()
@@ -4339,11 +4371,18 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.terminal.show()
             self.terminal.takeover(False)
         self._set_machine_tab_visible("Console", not machine)  # the terminal is the console in Machine mode
+        self._place_kill_dock()
+        if machine and not restored:
+            self.resizeDocks([self.machine_dock], [max(460, self.width() // 3)], Qt.Orientation.Horizontal)
         self._sync_mode_buttons()
 
     def _sync_mode_buttons(self) -> None:
-        for key, button in getattr(self, "mode_buttons", {}).items():
-            button.setChecked(key == getattr(self, "ui_mode", "design"))
+        switch = getattr(self, "mode_switch", None)
+        if switch is not None:
+            switch.blockSignals(True)
+            switch.setChecked(getattr(self, "ui_mode", "design") == "machine")
+            switch.blockSignals(False)
+            switch.update()
 
     def _set_machine_tab_visible(self, title: str, visible: bool) -> None:
         tabs = getattr(self, "machine_tabs", None)
@@ -4767,7 +4806,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             text, button = rows[key]
             mark = "✓" if done else ("➜" if key == nxt else "○")
             text.setText(f"{mark}  {label}")
-            colour = theme_color("ok") if done else (theme_color("accent") if key == nxt else theme_color("muted"))
+            colour = theme_color("ok") if done else (theme_color("accent_text") if key == nxt else theme_color("muted"))
             text.setStyleSheet(f"color: {colour};" + (" font-weight: 700;" if key == nxt else ""))
             button.setText(action)
             on_panel = action in CHECKLIST_ACTIONS_ON_PANEL  # v4 Block 10: the panel's own control is used
@@ -5192,11 +5231,85 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._expect_ok("$H")
             self._set_machine_controls()
 
-    def _reserve_kill_space(self, height: int, width: int) -> None:
-        """The status bar is as tall as the KILL overlay, and leaves room for it on the right."""
-        bar = self.statusBar()
-        bar.setFixedHeight(height)
-        bar.setContentsMargins(0, 0, width, 0)
+    def _place_kill_dock(self) -> None:
+        """Keep the KILL dock below the visible right-hand panel (Machine panel or workflow tabs)."""
+        dock = getattr(self, "kill_dock", None)
+        if dock is None:
+            return
+        right = Qt.DockWidgetArea.RightDockWidgetArea
+        # the bottom-right corner belongs to the right column, so the terminal ends where the KILL starts
+        # (restoreState of an older layout resets this)
+        self.setCorner(Qt.Corner.BottomRightCorner, right)
+        above = None
+        for candidate in (getattr(self, "machine_dock", None), getattr(self, "cam_tabs_dock", None)):
+            if candidate is not None and not candidate.isHidden() and not candidate.isFloating() \
+                    and self.dockWidgetArea(candidate) == right:
+                above = candidate
+                break
+        terminal = getattr(self, "terminal", None)
+        self._kill_beside_terminal = False
+        if above is not None:
+            a, k = above.geometry(), dock.geometry()
+            in_place = (self.dockWidgetArea(dock) == right and not dock.isHidden()
+                        and abs(a.left() - k.left()) <= 2 and abs(a.width() - k.width()) <= 2 and k.top() > a.top())
+            if not in_place:
+                width = above.width() if above.isVisible() and above.width() > 100 else 0
+                self.splitDockWidget(above, dock, Qt.Orientation.Vertical)
+                if width:
+                    self.resizeDocks([above], [width], Qt.Orientation.Horizontal)
+        elif terminal is not None and not terminal.isHidden() and not terminal.isFloating():
+            # no right-hand panel open: KILL sits at the right end of the terminal row instead
+            self.splitDockWidget(terminal, dock, Qt.Orientation.Horizontal)
+            self._kill_beside_terminal = True
+        elif self.dockWidgetArea(dock) != right:
+            self.addDockWidget(right, dock)
+        dock.show()
+        self._request_kill_fit()
+
+    def _queue_place_kill_dock(self, *_args) -> None:
+        if not getattr(self, "_kill_place_queued", False):
+            self._kill_place_queued = True
+
+            def run() -> None:
+                self._kill_place_queued = False
+                self._place_kill_dock()
+
+            QTimer.singleShot(0, self, run)
+
+    def _request_kill_fit(self) -> None:
+        """A resize, mode switch or terminal change: fit the KILL again (fresh retries)."""
+        self._kill_fit_retries = 0
+        QTimer.singleShot(0, self, self._fit_kill_dock)
+
+    def _fit_kill_dock(self) -> None:
+        """As tall as the terminal (a tenth of the window when it is closed or collapsed)."""
+        dock = getattr(self, "kill_dock", None)
+        if dock is None or getattr(self, "_fitting_kill", False):
+            return
+        self._fitting_kill = True
+        try:
+            terminal = getattr(self, "terminal", None)
+            height = 0
+            if terminal is not None and terminal.isVisible() and not terminal.isFloating() \
+                    and not getattr(terminal, "collapsed", False):
+                # same height as the terminal: both end at the status bar, so their top edges line up
+                height = terminal.height()
+            # pinned sizes: the dock layout must honour them at once (resizeDocks only settles lazily)
+            if getattr(self, "_kill_beside_terminal", False):
+                width = max(120, self.width() // 10)
+                dock.setMinimumHeight(0)
+                dock.setMaximumHeight(16777215)
+                dock.setFixedWidth(width)
+                return
+            if height < 60:
+                height = max(60, self.height() // 10)
+            height = min(height, max(60, self.height() // 2))
+            dock.setMinimumWidth(0)
+            dock.setMaximumWidth(16777215)
+            if dock.minimumHeight() != height or dock.maximumHeight() != height:
+                dock.setFixedHeight(height)
+        finally:
+            self._fitting_kill = False
 
     # ------------------------------------------------------------ manual cut (v4 Block 9)
     def _manual_cut_values(self, tool, material: str) -> CutValues:
@@ -6297,73 +6410,54 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         header.setObjectName("header")
         layout = QHBoxLayout(header)
         layout.setContentsMargins(18, 12, 18, 12)
+        layout.setSpacing(12)
+        # the brand is never cut off: it keeps the width and height of its text
         brand = QLabel("BasiCAM CNC")
-        _shrinkable(brand)
         brand.setObjectName("brand")
         subtitle = QLabel("PART SETUP  /  TOOL PLANNING")
-        _shrinkable(subtitle)
         subtitle.setObjectName("eyebrow")
         brand_col = QVBoxLayout()
         brand_col.setSpacing(2)
+        brand_col.setContentsMargins(0, 0, 0, 0)
         brand_col.addWidget(brand)
         brand_col.addWidget(subtitle)
+        self.brand_labels = (brand, subtitle)
         layout.addLayout(brand_col)
-        layout.addStretch(1)
-        # v4 Block 8: Design | Machine mode switch
-        self.mode_buttons: dict[str, QPushButton] = {}
-        self.mode_group = QButtonGroup(header)
-        self.mode_group.setExclusive(True)
-        for mode, text, tip in (("design", "Design", "Parts, sketches, operations and setups."),
-                                ("machine", "Machine", "Run the machine: controls, console, preview and manual cuts.")):
-            button = QPushButton(text)
-            button.setObjectName(f"{mode}ModeButton")
-            button.setCheckable(True)
-            button.setToolTip(tip)
-            button.clicked.connect(lambda _c=False, m=mode: self.set_ui_mode(m))
-            self.mode_group.addButton(button)
-            layout.addWidget(button)
-            self.mode_buttons[mode] = button
-        self.mode_buttons["design"].setChecked(True)
-        layout.addSpacing(12)
-        # Connection state is still tracked here but no longer shown; the Machine dock has it.
+        # the controls wrap onto a second row on a narrow window instead of being cut off or covered
+        controls = QWidget()
+        controls.setObjectName("headerControls")
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        controls.setSizePolicy(policy)
+        controls_layout = FlowLayout(controls, spacing=12, align_right=True)
+        self.header_controls = controls
+        layout.addWidget(controls, 1)
+        # Setup | Machine slide switch (the "design" layout is shown as Setup)
+        self.mode_switch = ToggleSwitch("Setup", "Machine")
+        self.mode_switch.setObjectName("modeSwitch")
+        self.mode_switch.setToolTip("Setup: parts, sketches, operations. Machine: controls, console, preview, manual cuts.")
+        self.mode_switch.toggled.connect(lambda on: self.set_ui_mode("machine" if on else "design"))
+        controls_layout.addWidget(self.mode_switch)
+        # Connection state (full text, never covered)
         self.machine_badge = QLabel("")
         self.machine_badge.hide()
         self.machine_state_indicator = QLabel("Disconnected / simulation only")
         self.machine_state_indicator.setObjectName("machineStateIndicator")
-        _shrinkable(self.machine_state_indicator)
         self.machine_state_indicator.setToolTip("Machine connection state; open Window > Machine & Console for details.")
-        layout.addWidget(self.machine_state_indicator)
-        layout.addSpacing(12)
-        self.open_part_button = QPushButton("Open part")
-        self.open_part_button.setObjectName("primaryButton")
-        self.open_part_button.clicked.connect(self.open_part)
-        layout.addWidget(self.open_part_button)
+        controls_layout.addWidget(self.machine_state_indicator)
         tools_button = QPushButton("Tool inventory")
         tools_button.clicked.connect(self.open_tool_library)
-        layout.addWidget(tools_button)
-        donate_button = QPushButton("Donate")
-        donate_button.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl("https://paypal.me/sharxbyte"))
-        )
-        layout.addWidget(donate_button)
-        # v4 Block 7: light / dark switch, top right (shows the mode it switches to)
-        self.theme_toggle = QPushButton()
+        controls_layout.addWidget(tools_button)
+        # light / dark slide switch, top right
+        self.theme_toggle = ToggleSwitch("☾ Dark", "☀ Light")
         self.theme_toggle.setObjectName("themeToggle")
-        self.theme_toggle.setCheckable(True)
         self.theme_toggle.setChecked(theme_mode(self.settings) == "light")
         self.theme_toggle.toggled.connect(self._set_light_mode)
-        self._update_theme_toggle_text()
-        layout.addWidget(self.theme_toggle)
+        controls_layout.addWidget(self.theme_toggle)
         return header
-
-    def _update_theme_toggle_text(self) -> None:
-        light = self.theme_toggle.isChecked()
-        self.theme_toggle.setText("☾ Dark" if light else "☀ Light")
-        self.theme_toggle.setToolTip("Switch to the dark theme." if light else "Switch to the light theme.")
 
     def _set_light_mode(self, light: bool) -> None:
         self.settings.setValue("view/theme", "light" if light else "dark")
-        self._update_theme_toggle_text()
         self._apply_theme()
 
     def _build_project_panel(self) -> QWidget:
@@ -6496,13 +6590,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.orient_button = QPushButton("Axes", self.plotter.interactor)
         self.orient_button.setToolTip("Assign the work origin and axes from a picked point and edge (Position tab).")
         self.orient_button.clicked.connect(self._show_axes_assignment)
+        self._style_view_overlay()
         for overlay_button in (self.normal_button, self.orient_button):
-            overlay_button.setFixedSize(58, 24)
-            overlay_button.setStyleSheet(
-                f"QPushButton{{background:{COLORS['panel_alt']};color:{COLORS['text']};"
-                f"border:1px solid {COLORS['line']};border-radius:4px;padding:0;font-size:11px}}"
-                f"QPushButton:hover{{border-color:{COLORS['accent']}}}"
-            )
             overlay_button.show()
         self.orientation_widget = vtkCameraOrientationWidget()
         self.orientation_widget.SetParentRenderer(self.plotter.renderer)
@@ -6570,7 +6659,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         tabs.insertTab(1, self._scroll_wrap(self._build_operation_panel()), "Operations")
         # existing order is now: Sketch, Operations, Tools & Speeds, Fixtures, Sim & Post, Setup & Export
         tabs.insertTab(3, self._build_notes_tab(), "Notes")
-        tabs.insertTab(5, self._scroll_wrap(self._build_preview_gcode_tab()), "Preview & G-code")
+        tabs.insertTab(5, self._scroll_wrap(self._build_preview_gcode_tab()), "Preview && G-code")
         tabs.insertTab(1, self._scroll_wrap(self._build_position_tab()), "Position")
         # v4 Block 11: every workflow page scrolls, so none sets the window's minimum size (wrapped
         # here, after the pages were built and extended)
@@ -6585,6 +6674,22 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.resizeDocks([self.cam_tabs_dock], [430], Qt.Orientation.Horizontal)
         self._refresh_notes_list()
         self._update_sketch_tab_state(False)
+
+    def _style_view_overlay(self) -> None:
+        """Normal / Axes over the 3D view: theme colours, sized to their (bold) text."""
+        for overlay_button in (getattr(self, "normal_button", None), getattr(self, "orient_button", None)):
+            if overlay_button is None:
+                continue
+            overlay_button.setStyleSheet(
+                f"QPushButton{{background:{COLORS['panel_alt']};color:{COLORS['text']};"
+                f"border:1px solid {COLORS['line']};border-radius:4px;padding:2px 8px;font-size:11px;"
+                f"font-weight:700;min-height:0}}"
+                f"QPushButton:hover{{border-color:{COLORS['accent']}}}"
+            )
+            overlay_button.ensurePolished()
+            hint = overlay_button.sizeHint()
+            overlay_button.setFixedSize(max(58, hint.width()), max(24, hint.height()))
+        self._position_view_overlay()
 
     def _position_view_overlay(self) -> None:
         """Place Normal / Orient just under the VTK orientation cube (top right)."""
@@ -6602,8 +6707,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             cube, pad_x, pad_y = 120, 10, 10
         left = interactor.width() - pad_x - cube
         top = pad_y + cube + 4
-        self.normal_button.move(left, top)
-        self.orient_button.move(left + 62, top)
+        right_edge = interactor.width() - 4
+        left = min(left, right_edge - self.normal_button.width() - self.orient_button.width() - 4)
+        self.normal_button.move(max(4, left), top)
+        self.orient_button.move(max(4, left) + self.normal_button.width() + 4, top)
         self.normal_button.raise_()
         self.orient_button.raise_()
 
@@ -8128,8 +8235,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _choose_part_paths(self, title: str) -> list[str]:
         extensions = " ".join(f"*{suffix}" for suffix in sorted(SUPPORTED_SUFFIXES))
         paths, _ = QFileDialog.getOpenFileNames(
-            self, title, "", f"Supported now ({extensions});;All files (*.*)"
+            self, title, start_dir(self.settings, "part"), f"Supported now ({extensions});;All files (*.*)"
         )
+        if paths:
+            remember_dir(self.settings, "part", paths[0])
         return list(paths)
 
     def _choose_part_path(self, title: str) -> str:
@@ -8137,9 +8246,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self,
             title,
-            "",
+            start_dir(self.settings, "part"),
             f"Supported now ({extensions});;All files (*.*)",
         )
+        remember_dir(self.settings, "part", path)
         return path
 
     def _load_part_path(self, path: str, replace_workspace: bool) -> None:
@@ -8285,9 +8395,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         row = self.parts_list.currentRow()
         targets = [self.parts[row]] if 0 <= row < len(self.parts) else list(self.parts)
         name = targets[0].name if len(targets) == 1 else "workspace"
-        path, _ = QFileDialog.getSaveFileName(self, "Export part", f"{name}.step", "STEP (*.step *.stp);;STL (*.stl)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export part", start_dir(self.settings, "export_part", f"{name}.step"),
+                                              "STEP (*.step *.stp);;STL (*.stl)")
         if not path:
             return
+        remember_dir(self.settings, "export_part", path)
         try:
             saved, skipped = export_parts(targets, path)
         except Exception as error:
@@ -8342,9 +8454,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Import stock geometry",
-            "",
+            start_dir(self.settings, "stock"),
             f"Supported formats ({extensions});;All files (*.*)",
         )
+        remember_dir(self.settings, "stock", path)
         if not path:
             return
         scale = 25.4 if self.units.imported_as is LengthUnit.INCHES else 1.0
@@ -8907,6 +9020,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 self.restoreState(state)
             except TypeError:
                 pass
+        self._place_kill_dock()  # a saved layout also restores the dock corners: the KILL takes its corner back
         normal = self.settings.value("window/normal")
         try:
             x, y, w, h = (int(v) for v in normal)
@@ -8964,6 +9078,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.manual_cut_tab.set_error_color(theme_color("error"))
         if hasattr(self, "terminal_core"):
             self._sync_terminal_colors()
+            for view in (getattr(getattr(self, "terminal", None), "view", None), getattr(self, "console_view", None)):
+                if view is not None:
+                    view.recolor()
+        self._style_view_overlay()
+        self._refresh_ready_checklist()  # its row colours come from the palette
+        for switch in (getattr(self, "mode_switch", None), getattr(self, "theme_toggle", None)):
+            if switch is not None:
+                switch.update()
         self.plotter.set_background(theme_color("viewport_bg"))
         if hasattr(self, "tool_preview_plotter"):
             self.tool_preview_plotter.set_background(theme_color("viewport_bg"))
@@ -8980,7 +9102,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         from basicam import terminal as terminal_module
 
         terminal_module.LEVEL_COLORS.update(
-            {"warning": theme_color("warning"), "error": theme_color("error"), "info": theme_color("text"),
+            {"warning": theme_color("warning"), "error": theme_color("error"), "info": theme_color("terminal_text"),
              "command": theme_color("terminal_command"), "response": theme_color("terminal_response")}
         )
         from basicam import gcode_viewer
@@ -9982,9 +10104,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export G-code",
-            "",
+            start_dir(self.settings, "gcode"),
             "G-code (*.nc *.gcode *.tap);;All files (*.*)",
         )
+        remember_dir(self.settings, "gcode", path)
         if not path:
             return
         Path(path).write_text(gcode_text, encoding="utf-8")
@@ -10858,7 +10981,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _vtk_address(dataset) -> str:
         return dataset.GetAddressAsString("")
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._request_kill_fit()
+
     def eventFilter(self, watched, event) -> bool:
+        if watched is getattr(self, "terminal", None) and event.type() in (
+                QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
+            self._request_kill_fit()
+            return False
         if (
             watched is self.parts_list
             and event.type() == QEvent.Type.KeyPress
@@ -11581,9 +11712,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if label is None:
             label = QLabel(self.plotter.interactor)
             label.setObjectName("sketchReadout")
-            label.setStyleSheet("background: rgba(20,20,20,200); color: white; padding: 2px 6px; border-radius: 3px;")
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             self._sketch_readout = label
+        sheet = (f"background: {theme_color('panel')}; color: {theme_color('text')};"  # follows light / dark
+                 f" border: 1px solid {theme_color('line')}; padding: 2px 6px; border-radius: 3px; font-weight: 700;")
+        if label.styleSheet() != sheet:
+            label.setStyleSheet(sheet)
         label.setText(text)
         label.adjustSize()
         if position is not None:
@@ -12526,9 +12660,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export sketches as DXF",
-            "",
+            start_dir(self.settings, "dxf"),
             "DXF drawing (*.dxf);;All files (*.*)",
         )
+        remember_dir(self.settings, "dxf", path)
         if not path:
             return
         if not path.lower().endswith(".dxf"):
@@ -12774,7 +12909,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             #eyebrow, #sectionLabel {{ color: {COLORS['muted']}; font-size: 10px;
                                        font-weight: 700; letter-spacing: 1px; }}
             #sectionLabel {{ padding-top: 5px; }}
-            #safeBadge {{ color: {COLORS['accent']}; border: 1px solid {COLORS['badge_line']};
+            #safeBadge {{ color: {COLORS['accent_text']}; border: 1px solid {COLORS['badge_line']};
                           padding: 6px 9px; font-size: 11px; font-weight: 700; }}
             #sidePanel {{ background: {COLORS['panel']}; }}
             #subToolbar, #viewFooter {{ background: {COLORS['panel']};
@@ -12783,7 +12918,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             #panelTitle {{ font-size: 17px; font-weight: 650; }}
             #mutedText {{ color: {COLORS['muted']}; font-size: 11px; }}
             #warningText {{ color: {COLORS['warning']}; font-size: 11px; }}
-            #readinessReady {{ color: {COLORS['accent']}; padding: 7px 4px;
+            #readinessReady {{ color: {COLORS['accent_text']}; padding: 7px 4px;
                                border-bottom: 1px solid {COLORS['line']}; }}
             #readinessMissing {{ color: {COLORS['warning']}; padding: 7px 4px;
                                  border-bottom: 1px solid {COLORS['line']}; }}
@@ -12807,6 +12942,47 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             QComboBox::drop-down {{ border: 0; width: 18px; }}
             QSplitter::handle {{ background: {COLORS['background']}; width: 2px; }}
             QScrollArea {{ background: transparent; }}
+            QLabel, QPushButton, QToolButton, QCheckBox, QRadioButton, QGroupBox, QTabBar::tab, QDockWidget,
+            QMenuBar::item, QMenu::item, QStatusBar, QStatusBar QLabel {{ font-weight: 700; }}
+            QLabel, QCheckBox, QRadioButton, #headerControls {{ background: transparent; }}
+            QLineEdit {{ background: {COLORS['input']}; border: 1px solid {COLORS['line']}; padding: 4px; }}
+            QPlainTextEdit {{ background: {COLORS['input']}; border: 1px solid {COLORS['line']};
+                              color: {COLORS['terminal_text']}; }}
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+                color: {COLORS['disabled_text']}; }}
+            QStatusBar {{ background: {COLORS['panel']}; color: {COLORS['muted']};
+                          border-top: 1px solid {COLORS['line']}; }}
+            QStatusBar::item {{ border: 0; }}
+            QDockWidget {{ color: {COLORS['text']}; }}
+            QDockWidget::title {{ background: {COLORS['header']}; padding: 5px 8px;
+                                  border-bottom: 1px solid {COLORS['line']}; }}
+            QMainWindow::separator {{ background: {COLORS['line']}; width: 3px; height: 3px; }}
+            QTabWidget::pane {{ border: 1px solid {COLORS['line']}; background: {COLORS['background']}; }}
+            QTabBar::tab {{ background: {COLORS['panel_alt']}; color: {COLORS['muted']};
+                            border: 1px solid {COLORS['line']}; padding: 6px 10px; }}
+            QTabBar::tab:selected {{ background: {COLORS['panel']}; color: {COLORS['text']};
+                                     border-bottom: 2px solid {COLORS['accent']}; }}
+            QTabBar QToolButton {{ background: {COLORS['panel_alt']}; border: 1px solid {COLORS['line']}; }}
+            QGroupBox {{ border: 1px solid {COLORS['line']}; margin-top: 14px; padding-top: 6px; }}
+            QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }}
+            QTreeView, QListView, QTableView {{ background: {COLORS['input']};
+                border: 1px solid {COLORS['line']}; alternate-background-color: {COLORS['panel_alt']};
+                selection-background-color: {COLORS['selected_row']}; selection-color: {COLORS['text']}; }}
+            QHeaderView::section {{ background: {COLORS['panel_alt']}; color: {COLORS['text']};
+                                    border: 0; border-right: 1px solid {COLORS['line']}; padding: 4px;
+                                    font-weight: 700; }}
+            QToolTip {{ background: {COLORS['panel']}; color: {COLORS['text']};
+                        border: 1px solid {COLORS['line']}; padding: 4px; }}
+            QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px;
+                border: 1px solid {COLORS['muted']}; background: {COLORS['input']}; }}
+            QRadioButton::indicator {{ border-radius: 7px; }}
+            QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+                background: {COLORS['accent']}; border-color: {COLORS['accent_text']}; }}
+            QCheckBox::indicator:disabled {{ border-color: {COLORS['disabled_line']}; }}
+            QScrollBar {{ background: {COLORS['panel']}; width: 12px; height: 12px; }}
+            QScrollBar::handle {{ background: {COLORS['line']}; min-width: 24px; min-height: 24px; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
         """
 
 

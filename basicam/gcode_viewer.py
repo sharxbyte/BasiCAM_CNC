@@ -414,8 +414,19 @@ class AdvancedEditorWindow(QDialog):
         return violations
 
     # ---------------------------------------------------------------- file actions
+    def _start_dir(self) -> str:
+        from basicam.session_state import start_dir
+
+        return start_dir(getattr(self.host, "settings", None), "program")
+
+    def _remember_dir(self, path: str) -> None:
+        from basicam.session_state import remember
+
+        remember(getattr(self.host, "settings", None), "program", path)
+
     def open_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open G-code", "", "G-code (*.nc *.gcode *.tap *.ngc);;All files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap *.ngc);;All files (*.*)")
+        self._remember_dir(path)
         if not path:
             return
         self.editor.setPlainText(Path(path).read_text(encoding="utf-8", errors="replace"))
@@ -437,7 +448,8 @@ class AdvancedEditorWindow(QDialog):
         if violations:
             QMessageBox.warning(self, "Motion guard", "The program has motion-guard violations and cannot run until fixed:\n\n"
                                 + "\n".join(v.text() for v in violations[:8]))
-        path, _ = QFileDialog.getSaveFileName(self, "Save G-code", "", "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        self._remember_dir(path)
         if path:
             Path(path).write_text(self.program_text(), encoding="utf-8")
             self.host.terminal_core.log("info", f"Saved program to {path}")
@@ -483,7 +495,8 @@ class AdvancedEditorWindow(QDialog):
         if dialog.choice == "cancel":
             return
         if dialog.choice == "backup":
-            path, _ = QFileDialog.getSaveFileName(self, "Save backup", "", "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+            path, _ = QFileDialog.getSaveFileName(self, "Save backup", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+            self._remember_dir(path)
             if not path:
                 return
             Path(path).write_text(self.program_text(), encoding="utf-8")
@@ -504,7 +517,8 @@ class AdvancedEditorWindow(QDialog):
         info = program.info(start)
         if info is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export highlighted section", "", "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export highlighted section", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        self._remember_dir(path)
         if not path:
             return
         before = program.info(start - 1) if start > 1 else info

@@ -146,7 +146,7 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 ## 17. KILL, jog feeds and spindle (v4)
 
-- [ ] There is exactly one KILL on each window that can move the machine, at its bottom right, red, about a tenth of the window across and down; it follows a window resize.
+- [ ] There is exactly one KILL on each window that can move the machine, at its bottom right, red. On the main window it sits under the right-hand panel (same width) and beside the terminal (same height); the terminal and the panel above reach it, nothing else uses a whole row. On the other windows it is about a tenth of the window across and down; it follows a resize.
 - [ ] With the preflight window or the soft-limit wizard open, the main window's KILL can still be clicked, and Ctrl+Shift+K works from any BasiCAM window.
 - [ ] A new machine's pad shows XY 500 mm/min and Z 200 mm/min (or less, if the controller's `$110`-`$112` are low).
 - [ ] Spindle On / Off, the RPM is held to the controller's `$30`; the override buttons change the spindle speed in the status. Reverse only where the machine allows it.
@@ -154,7 +154,7 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 ## 18. Machine mode and manual cut (air cut first)
 
-- [ ] **Machine** (top of the window) shows the machine panel on the right, the terminal at the bottom and the large preview; the project, workflow and setup panels are gone. **Design** brings them back. Switching does not disconnect.
+- [ ] The **Setup / Machine** switch set to **Machine** (top of the window) shows the machine panel on the right, the terminal at the bottom and the large preview; the project, workflow and setup panels are gone. **Setup** brings them back. Switching does not disconnect.
 - [ ] Manual cut: pick a tool and material; feed, plunge and RPM fill in; Override lets you type your own.
 - [ ] Type X 10, Y 5, Z -1: X, Y and Z move together in one straight line (not one after another), and Z never goes down faster than the plunge feed.
 - [ ] A move that would pass an end of travel or enter a keep-out turns that field red with the reason, before you click anything; Run move stays greyed out.
@@ -164,4 +164,5 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 ## 19. Window and theme
 
 - [ ] On this PC (including at 125 % / 150 % display scaling) the main window opens maximised, and its bottom edge, status bar and KILL sit above the taskbar.
-- [ ] **☀ Light** / **☾ Dark** (top right) switches the whole window, the 3D view and the terminal, and is remembered.
+- [ ] The **☾ Dark / ☀ Light** switch (top right) changes the whole window, the status bar, the 3D view buttons and the terminal (black text in light mode), only in colour, and is remembered. In light mode the accent is baby blue and the KILL a brighter red.
+- [ ] At this PC's normal and 125 % / 150 % scaling no header text, button or label is cut off or covered; on a narrow window the header controls move to a second row.

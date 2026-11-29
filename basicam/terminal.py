@@ -316,6 +316,16 @@ class TerminalView(QWidget):
             self._append(level, text)
         core.entry_added.connect(self._append)
 
+    def recolor(self) -> None:
+        """Redraw every line in the active theme's colours (after a light / dark switch)."""
+        bar = self.output.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 2
+        self.output.clear()
+        for level, text, _ in self.core.entries:
+            self._append(level, text)
+        if at_end:
+            bar.setValue(bar.maximum())
+
     def _append(self, level: str, text: str) -> None:
         color = LEVEL_COLORS.get(level, LEVEL_COLORS["info"])
         line = html.escape(TerminalCore.format_line(level, text))

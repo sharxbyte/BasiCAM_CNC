@@ -6,6 +6,8 @@ so tips written next to the widget code always win.
 
 from __future__ import annotations
 
+import re
+
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
@@ -72,7 +74,7 @@ TIPS_BY_TEXT: dict[str, str] = {
     "Preview tool in scene": "Show the current tool at the simulation position.",
     "G-code checklist…": "List the setup data still missing before G-code can be generated.",
     "+ New setup": "Add a machining setup with its own orientation and operations.",
-    "Estimate Stock Removal  Features": "Estimate removed volume and recognised features from part and stock.",
+    "Estimate Stock Removal & Features": "Estimate removed volume and recognised features from part and stock.",
     "Export CAM Package (.nc + Sheets)": "Write the G-code, setup sheet and tool list to a folder.",
     "Set Post-Processor": "Use the selected post-processor for export.",
     "Reset": "Return the simulation to the first segment.",
@@ -81,9 +83,9 @@ TIPS_BY_TEXT: dict[str, str] = {
     "Clear 3D Toolpath Preview": "Remove toolpath lines from the viewport.",
     "Assign Toolpath to Sketch": "Link the chosen operation's toolpath to the chosen sketch.",
     "Add Fixture": "Add a fixture box of this size to the collision model.",
-    "Check Collisions  Envelope": "Check toolpaths against fixtures and the machine travel.",
+    "Check Collisions & Envelope": "Check toolpaths against fixtures and the machine travel.",
     "Load Selected Tool": "Copy the library tool's data into the calculator.",
-    "Calculate Feeds  Speeds": "Calculate spindle speed and feed for the tool and material.",
+    "Calculate Feeds & Speeds": "Calculate spindle speed and feed for the tool and material.",
     "Preview Tool Cylinder in Scene": "Show the current tool at the simulation position.",
     "Point": "Place sketch points (P).",
     "Line": "Draw sketch lines (L).",
@@ -132,7 +134,8 @@ ACTION_TIPS: dict[str, str] = {
 
 
 def _label(obj) -> str:
-    return obj.text().replace("&", "").strip() if hasattr(obj, "text") else ""
+    # "&&" is a literal "&"; a single "&" only marks the mnemonic
+    return re.sub("&(&?)", r"\1", obj.text()).strip() if hasattr(obj, "text") else ""
 
 
 def _needs_tip(obj) -> bool:

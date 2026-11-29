@@ -491,6 +491,12 @@ def load_bcam_bundle(bcam_path: str | Path) -> WorkspaceSnapshot:
         return read_snapshot_from_directory(extract_dir)
 
 
+def default_session_cache() -> Path:
+    """The crash-recovery / autosave folder (per user, outside the program folder)."""
+    return (Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            / "BasiCAM_CNC" / "session_cache")
+
+
 class CrashResilientSessionManager:
     """
     Manages uncompressed working/autosave state ('saving' -> 'last-good') and
@@ -498,11 +504,7 @@ class CrashResilientSessionManager:
     """
 
     def __init__(self, cache_root: str | Path | None = None) -> None:
-        base = Path(cache_root) if cache_root is not None else (
-            Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-            / "BasiCAM_CNC"
-            / "session_cache"
-        )
+        base = Path(cache_root) if cache_root is not None else default_session_cache()
         self.cache_dir = base
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.saving_dir = self.cache_dir / "saving"
