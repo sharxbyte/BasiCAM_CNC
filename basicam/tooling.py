@@ -16,7 +16,6 @@ TOOL_TYPES = (
     "Tap",
     "Reamer",
     "Countersink",
-    "Groove cutter",
     "Fly cutter",
     "Spiral flute cutter",
     "Router bit",
@@ -26,6 +25,22 @@ TOOL_TYPES = (
     "Chamfer mill",
     "Custom",
 )
+# v7 Block 5 (checked against Harvey / Sandvik style catalogue drawings):
+# - "Groove cutter" was not a milling tool type of its own; such tools are T-slot cutters (head + plain neck).
+# - Head-type cutters cut only with their head: the neck between head and shank has no flutes and no edge.
+# - Straight-fluted by default: reamers (spiral only when chosen), countersinks, V-bits, chamfer mills,
+#   T-slot and dovetail cutters; fly cutters have inserts, no flutes. End mills, drills: 30° helix.
+HEAD_TYPES = frozenset({"T-slot cutter", "Dovetail cutter", "Fly cutter"})
+STRAIGHT_FLUTE_TYPES = frozenset({"Reamer", "Countersink", "V-bit", "Chamfer mill", "T-slot cutter", "Dovetail cutter",
+                                  "Fly cutter"})
+DEFAULT_HELIX = {"Tap": 35.0}  # a spiral-flute tap; types not listed: 30° unless straight-fluted
+LEGACY_TYPES = {"Groove cutter": "T-slot cutter"}
+
+
+def default_helix(tool_type: str) -> float:
+    if tool_type in STRAIGHT_FLUTE_TYPES:
+        return 0.0
+    return DEFAULT_HELIX.get(tool_type, 30.0)
 
 
 @dataclass
@@ -63,6 +78,7 @@ class ToolDefinition:
     taper_angle_deg: float = 0.0
     helix_angle_deg: float = 30.0
     profile_mode: str = "generated"  # "generated" from the dimensions, or "custom" (edited points)
+    spiral_flutes: bool = False  # v7 Block 5: reamers are straight-fluted unless this is on
 
     def __post_init__(self) -> None:
         if self.tool_type == "Custom":
@@ -84,6 +100,7 @@ class ToolDefinition:
         values = {key: value for key, value in dict(data).items() if key in known}
         values.setdefault("name", "Tool")
         values.setdefault("tool_type", "End mill")
+        values["tool_type"] = LEGACY_TYPES.get(values["tool_type"], values["tool_type"])  # v7 Block 5
         values["profile_points"] = [tuple(point) for point in values.get("profile_points", [])]
         if "profile_mode" not in values and values["profile_points"]:
             # Tools saved before v3: a profile the owner edited stays as a custom profile; an
@@ -176,7 +193,7 @@ def default_profile(tool: ToolDefinition) -> list[tuple[float, float]]:
         _upper_body(tool, pts, pts[-1][0], flute)
         return _dedupe(pts)
 
-    if kind in {"T-slot cutter", "Groove cutter", "Fly cutter"}:
+    if kind in {"T-slot cutter", "Fly cutter"}:
         # the cutting length is the head thickness; a neck joins the head to the shank
         head = cut
         neck_r = float(tool.neck_diameter_mm) / 2.0 or min(max(tool.shank_diameter_mm / 2.0, 0.05), radius * 0.35)
@@ -236,7 +253,7 @@ def validate_tool(tool: ToolDefinition) -> list[str]:
         problems.append("The flute length cannot be longer than the overall length.")
     if tool.reach_mm > tool.overall_length_mm + 1e-9:
         problems.append("The reach cannot be longer than the overall length.")
-    if tool.neck_diameter_mm > 0 and tool.tool_type not in {"T-slot cutter", "Groove cutter", "Dovetail cutter"}:
+    if tool.neck_diameter_mm > 0 and tool.tool_type not in HEAD_TYPES:
         if tool.neck_diameter_mm >= tool.diameter_mm:
             problems.append("A neck must be narrower than the cutting diameter.")
         if 0 < tool.reach_mm <= tool.flute_length_mm:
@@ -374,7 +391,6 @@ def default_tool_inventory() -> list[ToolDefinition]:
         ("M6 spiral tap", "Tap", 6, 4.8, 118, 3, 70, 24, 6, 20),
         ("6 mm reamer", "Reamer", 6, 0, 90, 6, 70, 28, 6, 24),
         ("12 mm countersink", "Countersink", 12, 3, 90, 3, 55, 12, 10, 10),
-        ("10 mm groove cutter", "Groove cutter", 10, 0, 90, 4, 55, 14, 6, 3),
         ("50 mm fly cutter", "Fly cutter", 50, 0, 90, 1, 80, 8, 12, 8),
         ("6 mm spiral flute", "Spiral flute cutter", 6, 0, 90, 2, 65, 24, 6, 22),
         ("6 mm router bit", "Router bit", 6, 0, 90, 2, 60, 20, 6, 18),
@@ -395,6 +411,7 @@ def default_tool_inventory() -> list[ToolDefinition]:
             flute_length,
             shank,
             cutting_length,
+            helix_angle_deg=default_helix(tool_type),
         )
         for (
             name,
@@ -472,8 +489,16 @@ def tool_preview_mesh(tool: ToolDefinition, angular_steps: int = 144) -> pv.Poly
     radius = max(tool.diameter_mm / 2.0, 0.05)
     cut = float(tool.cutting_length_mm)
     flute = max(float(tool.flute_length_mm), cut)
+    kind = tool.tool_type
+    if kind in HEAD_TYPES:
+        flute = cut  # v7 Block 5: only the head is cutting; the neck to the shank is plain
     flutes = max(int(tool.flute_count), 0)
-    helix = math.tan(math.radians(max(0.0, min(float(tool.helix_angle_deg), 60.0))))
+    if kind == "Fly cutter":
+        flutes = 0  # a round body carrying inserts, not a fluted cutter
+    helix_deg = float(tool.helix_angle_deg)
+    if kind == "Reamer" and not getattr(tool, "spiral_flutes", False):
+        helix_deg = 0.0
+    helix = math.tan(math.radians(max(0.0, min(helix_deg, 60.0))))
     step = max(min(flute, max(tool.overall_length_mm, 1.0)) / 60.0, 0.05)
     rows = _densify(profile, step)
     angles = np.linspace(0.0, 2 * math.pi, angular_steps, endpoint=False)
@@ -494,6 +519,8 @@ def tool_preview_mesh(tool: ToolDefinition, angular_steps: int = 144) -> pv.Poly
             ring = np.column_stack((r * scale * np.cos(angles), r * scale * np.sin(angles), np.full(angular_steps, z)))
         points.append(ring)
         zone = ZONE_CUTTING if z <= cut + 1e-9 else (ZONE_FLUTE if z <= flute + 1e-9 else ZONE_BODY)
+        if kind == "Fly cutter":
+            zone = ZONE_BODY  # the inserts are the cutting part
         zones.append(np.full(angular_steps, zone))
     pts = np.vstack(points)
     n = angular_steps
@@ -506,4 +533,24 @@ def tool_preview_mesh(tool: ToolDefinition, angular_steps: int = 144) -> pv.Poly
     mesh = pv.PolyData(pts, np.asarray(faces, dtype=np.int64))
     mesh.point_data["zone"] = np.concatenate(zones).astype(np.int8)
     mesh = mesh.clean(tolerance=1e-9)
+    if kind == "Fly cutter":
+        mesh = mesh.merge(fly_cutter_inserts(tool))
     return mesh
+
+
+def fly_cutter_inserts(tool: ToolDefinition) -> pv.PolyData:
+    """One or two inserts at the rim of a fly cutter (zone: cutting)."""
+    radius = max(tool.diameter_mm / 2.0, 0.05)
+    head = max(float(tool.cutting_length_mm), 0.5)
+    size = max(tool.diameter_mm * 0.08, 2.0)
+    count = 2 if int(tool.flute_count) >= 2 else 1
+    meshes = []
+    for i in range(count):
+        box = pv.Box(bounds=(radius - size, radius + size * 0.15, -size / 2, size / 2, -size * 0.1, min(head, size * 1.2)))
+        box = box.triangulate().rotate_z(360.0 * i / count, inplace=False)
+        box.point_data["zone"] = np.full(box.n_points, ZONE_CUTTING, dtype=np.int8)
+        meshes.append(box)
+    merged = meshes[0]
+    for extra in meshes[1:]:
+        merged = merged.merge(extra)
+    return merged

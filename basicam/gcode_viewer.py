@@ -170,7 +170,7 @@ COLORS = {
     "feed": "#e89f54",
     "tool": "#5ad2b0",
     "comment": "#7a8a8c",
-    "header": "#c2df54",
+    "header": "#1f6fd1",  # replaced by the theme on start (v7 Block 9: no yellow-green default)
     "number": "#7a8a8c",
 }
 THEME_KEYS = {"g": "code_g", "m": "code_m", "coord": "text", "feed": "code_feed", "tool": "code_tool",
@@ -367,6 +367,7 @@ class AdvancedEditorWindow(QDialog):
         self.editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.editor.customContextMenuRequested.connect(self._context_menu)
         self.editor.setPlainText(text)
+        self._saved_text = text  # v7 Block 10: closing with unsaved edits asks first
         self.editor.textChanged.connect(self._on_edited)
         layout.addWidget(self.editor, 1)
         self.status = QLabel("")
@@ -378,6 +379,35 @@ class AdvancedEditorWindow(QDialog):
         self.lock_timer.start()
         self.check_program("Loaded")
         self.update_lock()
+
+    # ---------------------------------------------------------------- closing (v7 Block 10)
+    def unsaved_changes(self) -> bool:
+        return bool(self.edited) and self.program_text() != getattr(self, "_saved_text", "")
+
+    def confirm_close(self) -> bool:
+        """Unsaved program edits: Save / Discard / Cancel (the X, Esc and Close all come here)."""
+        if not self.unsaved_changes():
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved program", "The program has edits that are not saved. Save them first?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save)
+        if answer == QMessageBox.StandardButton.Cancel:
+            return False
+        if answer == QMessageBox.StandardButton.Save:
+            self.save_file()
+            return not self.unsaved_changes()
+        return True
+
+    def reject(self) -> None:
+        if self.confirm_close():
+            super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self.confirm_close():
+            super().closeEvent(event)
+        else:
+            event.ignore()
 
     # ---------------------------------------------------------------- state
     def program_text(self) -> str:
@@ -463,6 +493,7 @@ class AdvancedEditorWindow(QDialog):
         self._remember_dir(path)
         if path:
             Path(path).write_text(self.program_text(), encoding="utf-8")
+            self._saved_text = self.program_text()
             self.host.terminal_core.log("info", f"Saved program to {path}")
 
     # ---------------------------------------------------------------- running

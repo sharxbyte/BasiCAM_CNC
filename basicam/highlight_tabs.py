@@ -15,6 +15,13 @@ class HighlightTabBar(QTabBar):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.highlighted: set[int] = set()
+        self.muted: set[int] = set()  # v7: not yet available, shown faded (still clickable)
+
+    def set_muted(self, index: int, on: bool) -> None:
+        changed = (index in self.muted) != bool(on)
+        (self.muted.add if on else self.muted.discard)(index)
+        if changed:
+            self.update()
 
     def set_highlighted(self, index: int, on: bool) -> None:
         changed = (index in self.highlighted) != bool(on)
@@ -27,9 +34,14 @@ class HighlightTabBar(QTabBar):
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().paintEvent(event)
-        if not self.highlighted:
+        if not self.highlighted and not self.muted:
             return
         painter = QPainter(self)
+        veil = QColor(color("panel_alt"))
+        veil.setAlpha(140)
+        for index in self.muted:
+            if 0 <= index < self.count() and self.isTabVisible(index) and index != self.currentIndex():
+                painter.fillRect(self.tabRect(index), veil)
         green = QColor(color("preflight"))
         fill = QColor(green)
         fill.setAlpha(70)

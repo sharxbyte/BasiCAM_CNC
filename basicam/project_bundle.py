@@ -260,7 +260,7 @@ def _deserialize_setups(raw_setups: list[dict[str, Any]]) -> list[MachiningSetup
                 name=str(s.get("name", "Setup 1")),
                 orientation=str(s.get("orientation", "Top (+Z)")),
                 origin_mm=origin_tuple,
-                color=str(s.get("color", "#c2df54")),
+                color=str(s.get("color", "") or _default_setup_color()),
                 operations=ops,
                 work_frame=s.get("work_frame") or None,
                 work_offset=str(s.get("work_offset", "G54")),
@@ -489,6 +489,12 @@ def load_bcam_bundle(bcam_path: str | Path) -> WorkspaceSnapshot:
         with zipfile.ZipFile(src_path, "r") as zf:
             zf.extractall(extract_dir)
         return read_snapshot_from_directory(extract_dir)
+
+
+def _default_setup_color() -> str:
+    from basicam.theme import ACTIVE_SETUP_PALETTE
+
+    return ACTIVE_SETUP_PALETTE[0] if ACTIVE_SETUP_PALETTE else "#1f6fd1"
 
 
 def default_session_cache() -> Path:

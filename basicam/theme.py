@@ -73,6 +73,11 @@ TOKENS: dict[str, str] = {
     "spindle_off": "#ff5252",
     "focus": "#ffd400",
     "focus_bg": "#3b3500",
+    "axis_outline": "#000000",  # v7 Block 8: halo under axis lines and labels
+    # v7 Block 9: one meaning for tool colours everywhere: cutting edge / non-cutting body / shank
+    "tool_cutting": "#ff9f1c",
+    "tool_body": "#9aa3a6",
+    "tool_shank": "#5f686c",
     "preflight": "#2e9e44",
     "on_preflight": "#ffffff",
 }
@@ -95,9 +100,9 @@ LIGHT_TOKENS: dict[str, str] = {
     "grid": "#c9d1cd",
     "grid_label": "#6b7775",
     "origin": "#1c2422",
-    "axis_x": "#d32f2f",
-    "axis_y": "#2e7d32",
-    "axis_z": "#1565c0",
+    "axis_x": "#e8000b",  # v7 Block 8: vivid, not darkened (4.2:1 on the light viewport)
+    "axis_y": "#009b30",  # 3.2:1
+    "axis_z": "#0050ff",  # 5.1:1
     "toolpath_cut": "#e07b00",
     "toolpath_rapid": "#7b4fd6",
     "sim_marker": "#038a6b",
@@ -134,6 +139,10 @@ LIGHT_TOKENS: dict[str, str] = {
     "spindle_off": "#d32f2f",
     "focus": "#c9a400",
     "focus_bg": "#fff3b0",
+    "axis_outline": "#111111",
+    "tool_cutting": "#d35400",
+    "tool_body": "#8c959b",
+    "tool_shank": "#4f575e",
     "preflight": "#2e7d32",
     "on_preflight": "#ffffff",
 }
@@ -171,6 +180,27 @@ COLORBLIND_TOKENS: dict[str, str] = {
 
 SETUP_PALETTE_DEFAULT: tuple[str, ...] = ("#c2df54", "#68b5e8", "#e89f54", "#c58be8", "#5ad2b0", "#d6b58a")
 SETUP_PALETTE_COLORBLIND: tuple[str, ...] = ("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#CC79A7")
+# v7 Block 9: light mode: strong, saturated, at least 3:1 on white, no yellow-green and no red
+SETUP_PALETTE_LIGHT: tuple[str, ...] = ("#1f6fd1", "#d35400", "#7b3fc4", "#00796b", "#b0186a", "#8d5a2b")
+SETUP_PALETTE_COLORBLIND_LIGHT: tuple[str, ...] = ("#0072B2", "#B35C00", "#A0407A", "#007A5A", "#5B3A9A", "#7A5F00")
+KNOWN_SETUP_PALETTES = (SETUP_PALETTE_DEFAULT, SETUP_PALETTE_COLORBLIND, SETUP_PALETTE_LIGHT,
+                        SETUP_PALETTE_COLORBLIND_LIGHT)
+
+
+def setup_palette_index(hex_color: str) -> int | None:
+    """Slot of a palette colour in any of BasiCAM's setup palettes (None: the owner picked it)."""
+    value = str(hex_color or "").lower()
+    for palette_ in KNOWN_SETUP_PALETTES:
+        lowered = [c.lower() for c in palette_]
+        if value in lowered:
+            return lowered.index(value)
+    return None
+
+
+def setup_palette_for(mode: str, vision: str) -> tuple[str, ...]:
+    if mode == "light":
+        return SETUP_PALETTE_LIGHT if vision == "normal" else SETUP_PALETTE_COLORBLIND_LIGHT
+    return SETUP_PALETTE_DEFAULT if vision == "normal" else SETUP_PALETTE_COLORBLIND
 
 # the only tokens that may be red: errors, keep-outs, KILL, and (owner, v6) the X axis and spindle-off outline
 ERROR_TOKENS = frozenset({"error", "keepout", "kill", "axis_x", "spindle_off"})
@@ -202,14 +232,15 @@ VISION_MODES = ("normal", "deuteranopia", "protanopia")
 VISION_LABELS = {"normal": "Normal", "deuteranopia": "Deuteranopia (red-green, most common)",
                  "protanopia": "Protanopia (red-green, red weak)"}
 # Deuteranopia: the Okabe-Ito palette above (COLORBLIND_TOKENS), plus the v6 state colours.
-DEUTERANOPIA_EXTRA = {"spindle_on": "#56B4E9", "spindle_off": "#E69F00", "preflight": "#0072B2"}
-DEUTERANOPIA_LIGHT_EXTRA = {"axis_x": "#B35C00", "axis_y": "#0060A0", "axis_z": "#A0407A",
-                            "spindle_on": "#0072B2", "spindle_off": "#B35C00", "preflight": "#0060A0"}
+DEUTERANOPIA_EXTRA = {"axis_x": "#ffa31a", "axis_y": "#4db8ff", "axis_z": "#e070c0",  # v7 Block 8: brighter
+                      "spindle_on": "#56B4E9", "spindle_off": "#E69F00", "preflight": "#0072B2"}
+DEUTERANOPIA_LIGHT_EXTRA = {"axis_x": "#d95f00", "axis_y": "#0066ff", "axis_z": "#cc0099",  # vivid + dark outline
+                            "spindle_on": "#0066ff", "spindle_off": "#d95f00", "preflight": "#0060A0"}
 # Protanopia (reds look dark): amber / blue / magenta axes (IBM colour-blind safe set), orange errors.
 PROTANOPIA_TOKENS: dict[str, str] = {
-    "axis_x": "#FFB000",
-    "axis_y": "#648FFF",
-    "axis_z": "#DC267F",
+    "axis_x": "#ffbb22",  # v7 Block 8: brighter
+    "axis_y": "#7aa0ff",
+    "axis_z": "#ff4da6",
     "highlight": "#785EF0",
     "selection": "#FFB000",
     "toolpath_cut": "#FE6100",
@@ -228,9 +259,9 @@ PROTANOPIA_TOKENS: dict[str, str] = {
     "preflight": "#3A63D8",
 }
 PROTANOPIA_LIGHT_TOKENS: dict[str, str] = {
-    "axis_x": "#A06E00",
-    "axis_y": "#3A63D8",
-    "axis_z": "#B0186A",
+    "axis_x": "#b87d00",  # v7 Block 8: vivid + dark outline (each at least 3:1 after simulation)
+    "axis_y": "#2a5cff",
+    "axis_z": "#d4008a",
     "selection": "#3A63D8",
     "warning": "#8a6d00",
     "sketch_underdefined": "#8a6d00",
@@ -354,7 +385,7 @@ def activate(settings=None, colorblind: bool | None = None, mode: str | None = N
     ACTIVE.clear()
     vision = "deuteranopia" if colorblind else ("normal" if colorblind is False else vision_mode(settings))
     ACTIVE.update(palette(settings, mode=mode, vision=vision))
-    ACTIVE_SETUP_PALETTE[:] = list(SETUP_PALETTE_COLORBLIND if vision != "normal" else SETUP_PALETTE_DEFAULT)
+    ACTIVE_SETUP_PALETTE[:] = list(setup_palette_for(mode or theme_mode(settings), vision))
     FONT["scale"] = LARGE_FONT_PX / BASE_FONT_PX if (settings is not None and
                                                     _as_bool(settings.value("access/large_text", False))) else 1.0
     _sync_legacy()

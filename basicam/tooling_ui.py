@@ -39,6 +39,15 @@ from basicam.theme import color as theme_color
 from basicam.window_fit import make_working_window, scrollable
 
 
+def tool_colour_legend() -> str:
+    """Rich-text key for the tool colours (v7 Block 9)."""
+    parts = []
+    for token, text in (("tool_cutting", "cutting edge"), ("tool_body", "flute / neck (not cutting)"),
+                        ("tool_shank", "shank")):
+        parts.append(f'<span style="color:{theme_color(token)}">&#9632;</span> {text}')
+    return " &nbsp; ".join(parts)
+
+
 class ToolLibraryDialog(QDialog):
     def __init__(self, tools: list[ToolDefinition], parent=None, machine_store=None, material_store=None,
                  picker: bool = False, connect_callback=None, is_connected=None, on_change=None,
@@ -174,6 +183,10 @@ class ToolLibraryDialog(QDialog):
             self.fields[key] = field
             self._field_labels[key] = title
             dimensions.addRow(title, field)
+        self.spiral_flutes_box = QCheckBox("Spiral flutes")
+        self.spiral_flutes_box.setToolTip("Reamers are straight-fluted; tick for a spiral-flute reamer and set its helix.")
+        self.spiral_flutes_box.toggled.connect(lambda *_: (self._apply_type_visibility(), self._update_preview(silent=True)))
+        dimensions.addRow("", self.spiral_flutes_box)
         self.fields["cutting_length_mm"].valueChanged.connect(self._cutting_length_changed)
         self.fields["flute_length_mm"].valueChanged.connect(self._flute_length_changed)
         self.tool_type.currentTextChanged.connect(self._apply_type_visibility)
@@ -242,9 +255,15 @@ class ToolLibraryDialog(QDialog):
 
         self.preview.set_background(theme_color("viewport_bg"))
         self.preview.add_axes(line_width=2)
-        self.preview.interactor.setToolTip("Cutting edges in orange, flutes in green, neck and shank in grey.")
         self.preview.interactor.setMinimumHeight(120)
-        self.editor_splitter.addWidget(self.preview.interactor)
+        preview_box = QWidget()
+        preview_layout = QVBoxLayout(preview_box)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.addWidget(self.preview.interactor, 1)
+        self.preview_legend = QLabel(tool_colour_legend())  # v7 Block 9: what the colours mean
+        self.preview_legend.setTextFormat(Qt.TextFormat.RichText)
+        preview_layout.addWidget(self.preview_legend)
+        self.editor_splitter.addWidget(preview_box)
         self.editor_splitter.setStretchFactor(0, 2)
         self.editor_splitter.setStretchFactor(1, 1)
         self.editor_splitter.setStretchFactor(2, 3)
@@ -322,7 +341,8 @@ class ToolLibraryDialog(QDialog):
             cells = [self.profile_table.item(row, col) for col in range(2)]
             rows.append(tuple(c.text().strip() if c is not None else "" for c in cells))
         values = tuple(round(float(field.value()), 6) for field in self.fields.values())
-        return (self.name.text().strip(), self.tool_type.currentText(), values, tuple(rows))
+        spiral = bool(getattr(self, "spiral_flutes_box", None) is not None and self.spiral_flutes_box.isChecked())
+        return (self.name.text().strip(), self.tool_type.currentText(), values, tuple(rows), spiral)
 
     def _set_baseline(self) -> None:
         self._baseline = self._form_state()
@@ -436,6 +456,7 @@ class ToolLibraryDialog(QDialog):
                 value = getattr(tool, key)
                 field.setValue(int(value) if key == "flute_count" else float(value) / self._scale(key))
             self._flute_linked = abs(tool.flute_length_mm - tool.cutting_length_mm) < 1e-6
+            self.spiral_flutes_box.setChecked(bool(getattr(tool, "spiral_flutes", False)))
             self._profile_mode = tool.profile_mode
             self._set_profile_table(tool.profile_points)
         finally:
@@ -467,7 +488,6 @@ class ToolLibraryDialog(QDialog):
         "Countersink": {"included_angle_deg", "tip_diameter_mm"},
         "V-bit": {"included_angle_deg", "tip_diameter_mm"},
         "Chamfer mill": {"included_angle_deg", "tip_diameter_mm"},
-        "Groove cutter": {"neck_diameter_mm"},
         "T-slot cutter": {"neck_diameter_mm"},
         "Dovetail cutter": {"included_angle_deg", "neck_diameter_mm"},
         "Fly cutter": set(),
@@ -486,7 +506,13 @@ class ToolLibraryDialog(QDialog):
         visible = set(self.fields) if kind == "Custom" else self.COMMON_FIELDS | self.TYPE_FIELDS.get(kind, set())
         for key, field in self.fields.items():
             self.dimensions_form.setRowVisible(field, key in visible)
-        head = kind in {"Groove cutter", "T-slot cutter", "Dovetail cutter", "Fly cutter"}
+        head = kind in {"T-slot cutter", "Dovetail cutter", "Fly cutter"}
+        # v7 Block 5: reamers are straight-fluted unless Spiral flutes is ticked
+        box = getattr(self, "spiral_flutes_box", None)
+        if box is not None:
+            self.dimensions_form.setRowVisible(box, kind == "Reamer")
+            if kind == "Reamer":
+                self.dimensions_form.setRowVisible(self.fields["helix_angle_deg"], box.isChecked())
         unit = "in" if self.inches else "mm"
         label = self.dimensions_form.labelForField(self.fields["cutting_length_mm"])
         if label is not None:
@@ -511,6 +537,7 @@ class ToolLibraryDialog(QDialog):
         values = {}
         for key, field in self.fields.items():
             values[key] = int(field.value()) if key == "flute_count" else self._value_mm(key)
+        values["spiral_flutes"] = bool(self.spiral_flutes_box.isChecked())
         points = []
         for row in range(self.profile_table.rowCount()):
             radius_item = self.profile_table.item(row, 0)
@@ -579,9 +606,14 @@ class ToolLibraryDialog(QDialog):
         self.preview_mesh = mesh
         self.preview.clear_actors()
         self.preview.add_axes(line_width=2)
-        colors = [theme_color("toolpath_cut"), theme_color("tool"), theme_color("face")]
+        # v7 Block 9: cutting edge / non-cutting flute or neck / shank, outlined so it reads on light and dark
+        colors = [theme_color("tool_cutting"), theme_color("tool_body"), theme_color("tool_shank")]
         self.preview.add_mesh(mesh, scalars="zone", cmap=colors, clim=[0, 2], n_colors=3,
-                              show_scalar_bar=False, smooth_shading=True)
+                              show_scalar_bar=False, smooth_shading=True,
+                              silhouette={"color": theme_color("axis_outline"), "line_width": 1.5})
+        legend = getattr(self, "preview_legend", None)
+        if legend is not None:
+            legend.setText(tool_colour_legend())
         self.dimension_labels = []
         if self.show_dimensions.isChecked():
             self._draw_dimensions(tool)

@@ -149,6 +149,22 @@ def hv_relation(p0, p1, plane: SketchPlane, limit_deg: float = HV_INFERENCE_DEG)
 
 
 # ---------------------------------------------------------------- chaining
+def inference_snap(cursor_uv, points_uv, tolerance: float):
+    """SOLIDWORKS-style inference: snap the cursor's u (or v) to an existing sketch point's u (or v) when it
+    is within ``tolerance``; returns (snapped uv, [source points used]) (v7 Block 4)."""
+    u, v = float(cursor_uv[0]), float(cursor_uv[1])
+    sources = []
+    best_u = min(((abs(p[0] - u), p) for p in points_uv), default=None, key=lambda c: c[0])
+    best_v = min(((abs(p[1] - v), p) for p in points_uv), default=None, key=lambda c: c[0])
+    if best_u is not None and best_u[0] <= tolerance:
+        u = float(best_u[1][0])
+        sources.append(tuple(best_u[1]))
+    if best_v is not None and best_v[0] <= tolerance:
+        v = float(best_v[1][1])
+        sources.append(tuple(best_v[1]))
+    return (u, v), sources
+
+
 @dataclass
 class ChainState:
     """A running line chain: each click continues from the last end point."""

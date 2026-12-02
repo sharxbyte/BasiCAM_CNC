@@ -98,6 +98,7 @@ from basicam.jog_pad import capped_feeds
 from basicam.auxiliaries import AUX_KINDS, AuxOutput, aux_lines, default_aux_for, missing_required
 from basicam.usage_tracking import ITEMS as USAGE_ITEMS, JobUsage, UsageStore, format_usage, usage_from_program
 from basicam.sketch_interaction import (
+    inference_snap,
     ChainState,
     cursor_readout,
     hv_relation,
@@ -137,7 +138,9 @@ from basicam.feeds_speeds import (
     recommend_cutting_params,
     slider_to_multiplier,
 )
-from basicam.setups import SETUP_PALETTE, MachiningSetup
+from basicam.setups import MachiningSetup
+from basicam.theme import ACTIVE_SETUP_PALETTE as SETUP_PALETTE  # follows the theme (v7 Block 9)
+from basicam.theme import setup_palette_index
 from basicam.stock_analysis import RoughingAnalysis
 from basicam.tooling import ToolDefinition, create_tool_mesh, default_tool_inventory, migrate_library_entries
 from basicam.sketch_workflow import (
@@ -308,6 +311,9 @@ CHECKLIST_ACTIONS_ON_PANEL = frozenset({"Connect", "Home", "Unlock", "Verify pos
 GRID_LINE_WIDTH = 1.0           # origin axes use the same line width as the grid
 KILL_HOLD_TIMEOUT_S = 2.0
 PAUSE_STAGE_TIMEOUT_S = 15.0
+STATUS_GAP_WARN_S = 5.0  # v7 Block 7: a quiet controller is only noted ...
+NOT_RESPONDING_S = 15.0  # ... and called "not responding" (position unverified) after this long
+NOT_RESPONDING_BUSY_S = 30.0  # while it runs, jogs or homes
 PREFLIGHT_UNVERIFIED_STEP_MM = 5.0  # v6 Block 2: preflight jogs before the position is verified
 PREFLIGHT_UNVERIFIED_FEED = 300.0  # v5 Block 2: each pause step (stop, spindle off, reset, retract)
 WORKFLOW_MENUS = ("File", "Edit", "Sketch", "View", "Tools", "Turning")  # per-workflow menus (viewport tabs)
@@ -516,6 +522,9 @@ class WorkspaceBundleMixin:
             "thickness_mm": float(getattr(part, "thickness_mm", 0.0) or 0.0),
             "quantity": int(getattr(part, "quantity", 1) or 1),
             "allow_rotation": bool(getattr(part, "allow_rotation", False)),
+            "stock_for": str(getattr(part, "stock_for", "") or ""),
+            "placement_offset": [float(v) for v in getattr(part, "placement_offset", (0.0, 0.0, 0.0))],
+            "kept_file_coordinates": bool(getattr(part, "kept_file_coordinates", False)),
         }
 
     def _collect_extras(self) -> dict:
@@ -669,6 +678,9 @@ class WorkspaceBundleMixin:
             part.thickness_mm = float(meta.get("thickness_mm", 0.0) or 0.0)
             part.quantity = max(1, int(meta.get("quantity", 1) or 1))
             part.allow_rotation = bool(meta.get("allow_rotation", False))
+            part.stock_for = str(meta.get("stock_for", "") or "")
+            part.placement_offset = tuple(float(v) for v in (meta.get("placement_offset") or (0.0, 0.0, 0.0)))
+            part.kept_file_coordinates = bool(meta.get("kept_file_coordinates", False))
             parts.append(part)
 
         self.parts = parts
@@ -1791,6 +1803,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             # owner deletes afterwards is not added again.
             tools = migrate_library_entries(tools, DEFAULT_TOOL_LIBRARY)
             self.settings.setValue("tools/library_migrated", True)
+        if not self.settings.value("tools/v7_shapes_migrated", False, type=bool):
+            # v7 Block 5: straight-fluted types lose the old blanket 30° helix (the owner's other values stay)
+            from basicam.tooling import STRAIGHT_FLUTE_TYPES
+
+            for tool in tools:
+                if tool.tool_type in STRAIGHT_FLUTE_TYPES and abs(float(tool.helix_angle_deg) - 30.0) < 1e-9:
+                    tool.helix_angle_deg = 0.0
+            self.settings.setValue("tools/v7_shapes_migrated", True)
+            self.settings.setValue("tools/inventory", json.dumps([tool.to_dict() for tool in tools]))
             self.settings.setValue("tools/inventory", json.dumps([tool.to_dict() for tool in tools]))
         return tools
 
@@ -1891,7 +1912,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.tool_description.setText(f"Preview unavailable: {error}")
             return
         plotter.clear_actors()
-        plotter.add_mesh(mesh, color=theme_color("tool"), show_edges=False, name="tool_preview")
+        try:  # v7 Block 9: the same cutting / body / shank colours as the inventory preview, outlined
+            from basicam.tooling import tool_preview_mesh
+
+            zoned = tool_preview_mesh(self.tools[index])
+            plotter.add_mesh(zoned, scalars="zone", clim=[0, 2], n_colors=3, show_scalar_bar=False, smooth_shading=True,
+                             cmap=[theme_color("tool_cutting"), theme_color("tool_body"), theme_color("tool_shank")],
+                             silhouette={"color": theme_color("axis_outline"), "line_width": 1.5}, name="tool_preview")
+        except (ValueError, TypeError, AttributeError):
+            plotter.add_mesh(mesh, color=theme_color("tool_body"), show_edges=False, name="tool_preview")
         self.tool_preview_mesh = mesh
         plotter.view_isometric()
         plotter.reset_camera()
@@ -2483,6 +2512,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
         machine_menu = self.menuBar().addMenu("Machine")
         self._add_command(machine_menu, "machine_inventory", "Machine inventory...", "", lambda *_: self.open_machine_inventory())
+        self._add_command(machine_menu, "machine_setup", "Machine setup...", "", lambda *_: self.open_machine_setup())
         self._add_command(machine_menu, "machine_load_last", "Load last machine", "", lambda *_: self.load_last_machine())
         self.connect_action = self._add_command(machine_menu, "machine_connect", "Connect", "", lambda *_: self._toggle_machine_connection())
         self._add_command(machine_menu, "machine_ports", "Ports...", "", lambda *_: self.open_ports_dialog())
@@ -2608,6 +2638,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.connect_button = QPushButton("Connect")
         self.connect_button.clicked.connect(self._toggle_machine_connection)
         connect_row.addWidget(self.connect_button)
+        self.reconnect_button = QPushButton("Reconnect")
+        self.reconnect_button.setToolTip("Open the port that was lost again, with the same machine.")
+        self.reconnect_button.clicked.connect(lambda *_: self.reconnect_lost_port())
+        self.reconnect_button.hide()
+        connect_row.addWidget(self.reconnect_button)
         connection_panel.addLayout(connect_row)
         self.machine_status_label = QLabel("Disconnected · GRBL-compatible controllers only")
         self.machine_status_label.setWordWrap(True)
@@ -2671,6 +2706,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             zero_row.addWidget(button)
             self.zero_buttons[key] = button
         controller_layout.addLayout(zero_row)
+        motor_row = QHBoxLayout()  # v7 Block 7: what $1 does, and keeping the motors powered
+        self.motor_hold_label = QLabel("Motor hold ($1): unknown until connected")
+        self.motor_hold_label.setObjectName("mutedText")
+        self.motor_hold_label.setWordWrap(True)
+        motor_row.addWidget(self.motor_hold_label, 1)
+        self.motor_hold_button = QPushButton("Keep motors powered")
+        self.motor_hold_button.setToolTip("Sets $1=255 so the motors stay powered between moves (asks first).")
+        self.motor_hold_button.clicked.connect(lambda *_: self.keep_motors_powered())
+        motor_row.addWidget(self.motor_hold_button)
+        controller_layout.addLayout(motor_row)
         self.hold_button = QPushButton("Feed hold")
         self.hold_button.clicked.connect(lambda: self._send_realtime(b"!", "Feed hold"))
         self.resume_button = QPushButton("Resume")
@@ -2713,7 +2758,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             program_row.addWidget(button)
         controller_layout.addWidget(program_group)
         controller_layout.addStretch(1)
-        tabs.addTab(self._scroll_wrap(controller_page), "Controller")
+        self._add_gated_tab(tabs, controller_page, "Controller")
 
         # ---- Jog tab: the arrow pad (the DRO stays above)
         jog_page = QWidget()
@@ -2757,7 +2802,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         jog_layout.addWidget(self.keyboard_prompt, 8, 0, 1, 2)
         jog_page_layout.addWidget(jog_group)
         jog_page_layout.addStretch(1)
-        tabs.addTab(self._scroll_wrap(jog_page), "Jog")
+        self._add_gated_tab(tabs, jog_page, "Jog")
 
         # ---- Overrides tab: off until Enable overrides is ticked
         overrides_page = QWidget()
@@ -2793,7 +2838,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 self.override_buttons.append(button)
             overrides_layout.addWidget(box)
         overrides_layout.addStretch(1)
-        tabs.addTab(self._scroll_wrap(overrides_page), "Overrides")
+        self._add_gated_tab(tabs, overrides_page, "Overrides")
 
         # v4 Block 9: manual cut, guarded live (with unlock / reset at its top, v6 Block 1)
         self.manual_cut_tab = ManualCutTab(
@@ -2811,7 +2856,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         manual_layout = QVBoxLayout(manual_page)
         self._add_machine_actions_row(manual_layout, ("unlock", "reset"))
         manual_layout.addWidget(self.manual_cut_tab, 1)
-        tabs.addTab(self._scroll_wrap(manual_page), "Manual cut")
+        self._add_gated_tab(tabs, manual_page, "Manual cut")
 
         self.console_view = TerminalView(self.terminal_core)
         self.console_view.submitted.connect(lambda text: self._send_console_command(text, self.console_view))
@@ -2822,8 +2867,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             "info", "Disconnected. Connect a GRBL-compatible controller to query status or send commands."
         )
         tabs.addTab(self.console_view, "Console")
-        tabs.addTab(self._scroll_wrap(self._build_aux_usage_panel()), "Auxiliaries && usage")
-        tabs.addTab(self._scroll_wrap(self._build_tool_table_panel()), "Tool table")
+        self._add_gated_tab(tabs, self._build_aux_usage_panel(), "Auxiliaries && usage")
+        self._add_gated_tab(tabs, self._build_tool_table_panel(), "Tool table")
 
         self.machine_timer = QTimer(self)
         self.machine_timer.setInterval(100)
@@ -4037,6 +4082,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.position_verified_box.setChecked(False)
             self.preflight_complete = False
             self._preflight_pending = True  # preflight repeats after every (re)connect
+            self._setup_offered = False  # v7 Block 6: Machine setup is offered once per connection
+            self._identified_at = None
             # v3 Block 7: wait for the boot banner, then $I / $$ / ? (a board that resets on open loses
             # anything sent at once); $$ is read-only: rates for the multiplier clamp, $5/$21/$22.
             now = self._clock()
@@ -4235,6 +4282,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                         self.terminal_core.log("command", command)
         except Exception as error:
             self._console_log(f"Serial error: {error}")
+            port = getattr(self.grbl_controller, "port_name", "") or ""
+            self._lost_port = (port, self.baud_combo.currentText()) if port else None
+            self.terminal_core.log("error", "Connection lost: the serial port stopped answering. Check the USB cable "
+                                            "and power; on Windows, USB power saving can drop the port. Use Reconnect.")
+            self._set_diagnostic("Connection lost. Check the cable and power, then Reconnect.")
+            self.statusBar().showMessage("Connection lost: see the terminal. Reconnect when ready.", 15000)
             self.machine_timer.stop()
             self.grbl_controller.close()
             self.grbl_controller = None
@@ -4320,7 +4373,59 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._check_missing_ok()
         if identified:
             self._maybe_start_preflight()  # once the position is verified (v3 Block 8)
+            self._maybe_offer_machine_setup()
         self._set_machine_controls()
+
+    # ------------------------------------------------------------ machine setup on first connect (v7 Block 6)
+    def _maybe_offer_machine_setup(self) -> None:
+        machine = self.current_machine
+        if machine is None or getattr(self, "_setup_offered", True):
+            return
+        if getattr(machine, "setup_done", False) or getattr(machine, "setup_never_ask", False):
+            self._setup_offered = True
+            return
+        now = self._clock()
+        if getattr(self, "_identified_at", None) is None:
+            self._identified_at = now
+        # wait for the $$ answer (travel is reported last) or a few seconds
+        if 132 not in self.grbl_settings and now - self._identified_at < 4.0:
+            return
+        self._setup_offered = True
+        self.open_machine_setup()
+
+    def open_machine_setup(self):
+        """Machine > Machine setup...: prefilled from the controller; saves to the current machine."""
+        from basicam.machine_setup import MachineSetupDialog
+
+        machine = self.current_machine
+        if machine is None:
+            QMessageBox.information(self, "Machine setup", "Select or add a machine first.")
+            return None
+        axes = self.grbl_capabilities.axes if self.grbl_capabilities is not None else ""
+        dialog = MachineSetupDialog(machine, dict(self.grbl_settings), axes, self)
+        make_working_window(dialog)
+        dialog.finished.connect(lambda _r, d=dialog: self._machine_setup_finished(d))
+        self._machine_setup_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _machine_setup_finished(self, dialog) -> None:
+        machine = self.current_machine
+        if machine is None:
+            return
+        if dialog.choice == "finish":
+            self.machine_store.save(machine)
+            self._sync_machine_profile()
+            self._refresh_machine_combo()
+            self.terminal_core.log("info", f"Machine setup saved to {machine.name}.")
+            if dialog.soft_limits.isChecked():
+                self._open_soft_limit_wizard()
+        elif dialog.choice == "never":
+            machine.setup_never_ask = True
+            self.machine_store.save(machine)
+            self.terminal_core.log("info", f"Machine setup will not be asked again for {machine.name} "
+                                           "(Machine > Machine setup... any time).")
+        self._machine_setup_dialog = None
 
     # ------------------------------------------------------------ connection health and diagnostics (v3 Block 7)
     def _clock(self) -> float:
@@ -4344,6 +4449,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _status_received(self, status) -> None:
         self._last_status_at = self._clock()
+        if getattr(self, "_gap_noted", False):
+            self._gap_noted = False
+            self.terminal_core.log("info", "Status reports resumed.")
+        state_now = status.state.split(":")[0]
+        previous = getattr(self, "_last_state_logged", "")
+        if state_now != previous:
+            self._last_state_logged = state_now
+            routine = {"Idle", "Run", "Jog", "Home"}
+            if previous and not (state_now in routine and previous in routine):
+                # v7 Block 7: Sleep, Alarm, Door, Hold, Check changes are logged (timestamped in the log file)
+                self.terminal_core.log("info", f"Controller state: {previous} -> {state_now}")
         tab = getattr(self, "manual_cut_tab", None)
         position = tuple(status.machine_position or status.work_position or ())
         if tab is not None and position != getattr(self, "_manual_cut_last_position", None):
@@ -4401,7 +4517,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.pins_label.setStyleSheet(f"color: {color};")
 
     def _check_controller_health(self) -> None:
-        """No status report for 5 s while connected: say so, hold any stream, position unverified."""
+        """v7 Block 7: a status gap of 5 s is only noted; after 15 s (30 s while busy) the controller is
+        "not responding": say so, hold any stream, position unverified. It recovers by itself."""
         hs = getattr(self, "handshake", None)
         if self.grbl_controller is None or self.grbl_capabilities is None or (hs is not None and not hs.done):
             return
@@ -4410,10 +4527,20 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if getattr(self, "homing_in_progress", False) and \
                 self._clock() - getattr(self, "_homing_started_at", self._clock()) <= HOMING_TIMEOUT_S:
             return  # many boards do not answer '?' during the homing seek (v4 Block 1)
-        if self._clock() - getattr(self, "_last_status_at", self._clock()) <= 5.0:
+        gap = self._clock() - getattr(self, "_last_status_at", self._clock())
+        if gap <= STATUS_GAP_WARN_S:
+            self._gap_noted = False
+            return
+        state = self.grbl_status.state.casefold() if self.grbl_status is not None else ""
+        limit = NOT_RESPONDING_BUSY_S if (state in ("run", "jog", "home") or self._program_running()) else NOT_RESPONDING_S
+        if gap <= limit:
+            if not getattr(self, "_gap_noted", False):
+                self._gap_noted = True
+                self.terminal_core.log("warning", f"No status report for {STATUS_GAP_WARN_S:g} s; waiting "
+                                                  f"(\"not responding\" after {limit:g} s).")
             return
         self._not_responding = True
-        self.terminal_core.log("error", "Controller not responding: no status report for 5 s.")
+        self.terminal_core.log("error", f"Controller not responding: no status report for {limit:g} s.")
         self._set_diagnostic("Controller not responding. Check the cable and power, then Reset connection.")
         if self._program_running():
             self.stop_program_stream()
@@ -4496,6 +4623,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             button.setToolTip("" if result.allowed else self._why(result))
         self._update_preflight_status(connected, identified)
         self._update_machine_tab_gating()
+        self._update_motor_hold(connected, identified)
+        self.reconnect_button.setVisible(not connected and getattr(self, "_lost_port", None) is not None)
         verify = self.readiness("verify")
         self.position_verified_box.setEnabled(verify.allowed or self.position_verified)
         self._update_spindle_controls(connected, identified)
@@ -7053,6 +7182,57 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         layout.addLayout(row)
         return made
 
+    def _update_motor_hold(self, connected: bool, identified: bool) -> None:
+        value = self.grbl_settings.get(1) if identified else None
+        if value is None:
+            self.motor_hold_label.setText("Motor hold ($1): unknown until the controller reports its settings.")
+            self.motor_hold_button.setVisible(False)
+            return
+        if int(value) >= 255:
+            self.motor_hold_label.setText("Motor hold ($1=255): the motors stay powered between moves.")
+            self.motor_hold_button.setVisible(False)
+        else:
+            self.motor_hold_label.setText(f"Motor hold ($1={int(value)}): the motors release {int(value)} ms after each "
+                                          "move, so the axes can go limp (it looks like the machine fell asleep).")
+            self.motor_hold_button.setVisible(True)
+            result = self.readiness("console_setting")
+            self.motor_hold_button.setEnabled(result.allowed)
+            self.motor_hold_button.setToolTip("Sets $1=255 so the motors stay powered between moves (asks first)."
+                                              if result.allowed else self._why(result))
+
+    def keep_motors_powered(self) -> bool:
+        """$1=255 after confirmation, through the console-settings gate; remembered on the machine."""
+        result = self.readiness("console_setting")
+        if not result.allowed:
+            self._refuse(result, "Keep motors powered")
+            return False
+        answer = QMessageBox.question(
+            self, "Keep motors powered",
+            "Set $1=255 on the controller? The stepper motors then stay powered between moves (they hold position and "
+            "may run warm). You can set $1 back from the console.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._send_machine_line("$1=255")
+        self.grbl_controller.send_line("$$")
+        self.grbl_settings[1] = 255.0
+        if self.current_machine is not None:
+            self.current_machine.motor_hold = True
+            self.machine_store.save(self.current_machine)
+        self._set_machine_controls()
+        return True
+
+    def reconnect_lost_port(self) -> bool:
+        lost = getattr(self, "_lost_port", None)
+        if not lost or self.grbl_controller is not None:
+            return False
+        port, baud = lost
+        ok = bool(self._open_controller(port, baud))
+        if ok:
+            self._lost_port = None
+            self.terminal_core.log("info", f"Reconnected to {port}.")
+        self._set_machine_controls()
+        return ok
+
     def _update_preflight_status(self, connected: bool, identified: bool) -> None:
         label = getattr(self, "preflight_status_label", None)
         if label is None:
@@ -7078,23 +7258,50 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.preflight_start_button.setText("Start preflight again" if running or self.preflight_complete else "Start preflight")
         self.preflight_start_button.setEnabled(bool(connected and identified))
 
+    def _add_gated_tab(self, tabs, page, title: str) -> int:
+        """A machine tab that can always be opened and looked at; until the preflight is complete its
+        controls are greyed out under a preview banner (v7 Block 1)."""
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        banner = QFrame()
+        banner.setObjectName("previewBanner")
+        row = QHBoxLayout(banner)
+        row.setContentsMargins(8, 4, 8, 4)
+        text = QLabel("Preview: these controls work once the preflight is complete.")
+        text.setWordWrap(True)
+        row.addWidget(text, 1)
+        go = QPushButton("Go to Preflight")
+        go.clicked.connect(lambda *_: self.machine_tabs.setCurrentIndex(self.preflight_tab_index))
+        row.addWidget(go)
+        layout.addWidget(banner)
+        scroll = self._scroll_wrap(page)
+        layout.addWidget(scroll, 1)
+        if not hasattr(self, "gated_tabs"):
+            self.gated_tabs: list[tuple[QWidget, QWidget, QWidget]] = []
+        self.gated_tabs.append((container, banner, page))
+        return tabs.addTab(container, title)
+
     def _update_machine_tab_gating(self) -> None:
-        """Until the preflight is complete every other machine tab is greyed out and the Preflight tab is
-        highlighted green (owner, v6). KILL is outside the tabs and never greyed."""
+        """Until the preflight is complete the other machine tabs can be opened and looked at, but their
+        controls are greyed out under a preview banner, their titles muted and the Preflight tab
+        highlighted green (owner, v6 / v7). KILL is outside the tabs and never greyed."""
         tabs = getattr(self, "machine_tabs", None)
         index = getattr(self, "preflight_tab_index", None)
         if tabs is None or index is None:
             return
         done = bool(self.preflight_complete)
-        for i in range(tabs.count()):
-            if i == index or tabs.tabText(i) == "Console":
-                continue
-            tabs.setTabEnabled(i, done)
-            tabs.setTabToolTip(i, "" if done else "Complete the preflight first (Preflight tab).")
+        for container, banner, page in getattr(self, "gated_tabs", []):
+            page.setEnabled(done)
+            banner.setVisible(not done)
+            i = tabs.indexOf(container)
+            if i >= 0:
+                tabs.setTabEnabled(i, True)
+                tabs.setTabToolTip(i, "" if done else "Complete the preflight first (Preflight tab).")
+                tabs.highlight_bar.set_muted(i, not done)
         tabs.highlight_bar.set_highlighted(index, not done)
         tabs.setTabText(index, "Preflight" if done else "Preflight (to do)")
-        if not done and not tabs.isTabEnabled(tabs.currentIndex()):
-            tabs.setCurrentIndex(index)
 
     def _save_probe_settings(self, present: bool, plate_mm: float, unit: str) -> None:
         machine = self.current_machine
@@ -7460,6 +7667,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         import_stock = QPushButton("Import billet")
         import_stock.clicked.connect(self.open_stock)
         stock_actions.addWidget(import_stock, 1, 0, 1, 2)
+        stock_actions.addWidget(QLabel("Billet for"), 2, 0)
+        self.billet_target_combo = QComboBox()
+        self.billet_target_combo.setToolTip("The part this billet belongs to; it moves with that part.")
+        self.billet_target_combo.currentIndexChanged.connect(self._billet_target_changed)
+        stock_actions.addWidget(self.billet_target_combo, 2, 1)
         layout.addLayout(stock_actions)
         self.stock_status = QLabel("No stock geometry")
         self.stock_status.setObjectName("mutedText")
@@ -7627,6 +7839,21 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         for setter, token in ((rep.SetXAxisColor, "axis_x"), (rep.SetYAxisColor, "axis_y"), (rep.SetZAxisColor, "axis_z")):
             value = theme_color(token).lstrip("#")
             setter(*(int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4)))
+        # v7 Block 8: the triad grows with Large text; its labels are bold with a dark outline
+        from basicam.theme import FONT
+
+        size = int(round(120 * float(FONT["scale"])))
+        try:
+            rep.SetSize(size, size)
+        except TypeError:
+            pass
+        for getter in (rep.GetXPlusLabelProperty, rep.GetYPlusLabelProperty, rep.GetZPlusLabelProperty,
+                       rep.GetXMinusLabelProperty, rep.GetYMinusLabelProperty, rep.GetZMinusLabelProperty):
+            prop = getter()
+            prop.SetBold(True)
+            prop.SetFontSize(int(round(14 * float(FONT["scale"]))))
+            prop.SetShadow(True)  # a dark edge behind each letter
+            prop.SetShadowOffset(1, -1)
 
     def _style_view_overlay(self) -> None:
         """Normal / Axes over the 3D view: theme colours, sized to their (bold) text."""
@@ -7718,6 +7945,12 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.sketch_status.setObjectName("mutedText")
         self.sketch_status.setWordWrap(True)
         layout.addWidget(self.sketch_status)
+        self.sketch_hint = QLabel(  # v7 Block 4: the SOLIDWORKS conventions, in one line
+            "Line: click, click to chain; drag for one line; double-click, Esc or right-click ends; type a length + "
+            "Enter; clicking a point or model corner starts there; Ctrl turns automatic relations off.")
+        self.sketch_hint.setObjectName("mutedText")
+        self.sketch_hint.setWordWrap(True)
+        layout.addWidget(self.sketch_hint)
 
         # ---- drawing tools (enabled only while a sketch is active)
         self.sketch_kind = QComboBox()
@@ -8340,6 +8573,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.picked_label.setObjectName("mutedText")
         self.picked_label.setWordWrap(True)
         pick_layout.addWidget(self.picked_label)
+        self.drag_move_button = QPushButton("Move by dragging")
+        self.drag_move_button.setCheckable(True)
+        self.drag_move_button.setToolTip("Drag a model in the view; it snaps to other models' vertices. Esc cancels.")
+        pick_layout.addWidget(self.drag_move_button)
+        self.carry_billet_box = QCheckBox("Move the part's billet with it")
+        self.carry_billet_box.setChecked(True)
+        pick_layout.addWidget(self.carry_billet_box)
         layout.addWidget(pick_box)
 
         align_box = QGroupBox("Align (one undoable step each)")
@@ -8476,14 +8716,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 return None
             target = self._feature_face(*others[0])
             return align_faces_matrix(face[0], face[1], target[0], target[1], offset, flip) if target else None
+        if mode == "Vertex to vertex":
+            picks = getattr(self, "position_vertex_picks", [])
+            if len(picks) < 2:
+                self.statusBar().showMessage("Pick a vertex on the model to move, then the target vertex.", 4000)
+                return None
+            (_m, moving), (_t, target) = picks[-2], picks[-1]
+            return matrix_translate(np.asarray(target) - np.asarray(moving) + np.array([0, 0, offset]))
         if not self.position_points:
             self.statusBar().showMessage("Pick a reference point on the part first.", 4000)
             return None
-        if mode == "Vertex to vertex":
-            if len(self.position_points) < 2:
-                self.statusBar().showMessage("Pick the part vertex, then the target vertex.", 4000)
-                return None
-            return matrix_translate(self.position_points[-1] - self.position_points[-2] + np.array([0, 0, offset]))
         reference = self.position_points[-1]
         if mode == "Point to coordinates":
             target = np.array([s.value() for s in self.move_xyz])
@@ -8497,6 +8739,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _position_preview(self, matrix: np.ndarray | None) -> None:
         index = self._position_part_index()
+        picks = getattr(self, "position_vertex_picks", [])
+        if getattr(self, "align_mode", None) is not None and self.align_mode.currentText() == "Vertex to vertex" \
+                and len(picks) >= 2:
+            index = picks[-2][0]  # the model whose vertex was picked first moves
+        self._position_preview_for(index, matrix)
+
+    def _position_preview_for(self, index: int | None, matrix: np.ndarray | None) -> None:
         self.plotter.remove_actor("position-preview", render=False)
         if matrix is None or index is None:
             self.plotter.render()
@@ -8510,11 +8759,25 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _apply_matrix(self, matrix: np.ndarray | None, label: str) -> None:
         index = self._position_part_index()
+        carry = True
+        picks = getattr(self, "position_vertex_picks", [])
+        if getattr(self, "align_mode", None) is not None and self.align_mode.currentText() == "Vertex to vertex" \
+                and len(picks) >= 2 and label == "Align part":
+            index = picks[-2][0]  # the model whose vertex was picked first moves (v7 Block 3)
+            target = self.parts[picks[-1][0]]
+            carry = target is not self._assigned_billet(self.parts[index]) and target.role is not PartRole.STOCK
+            if picks[-1][0] == index:
+                self.statusBar().showMessage("Pick the target vertex on a different model.", 4000)
+                return
         if matrix is None or index is None:
             return
-        self._apply_transform(self.parts[index], transform_part(self.parts[index], matrix), label)
+        self._apply_transform(self.parts[index], transform_part(self.parts[index], matrix), label, carry_billet=carry)
+        self.position_vertex_picks = []
+        self._draw_position_markers()
 
     def _position_reset(self) -> None:
+        self.position_vertex_picks = []
+        self._draw_position_markers()
         for spin in self.move_xyz:
             spin.setValue(0.0)
         self.rotate_angle.setValue(0.0)
@@ -8525,15 +8788,168 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.plotter.render()
 
     def _toggle_position_picking(self, enabled: bool) -> None:
-        try:
-            if enabled:
-                self.plotter.enable_point_picking(
-                    callback=self._on_position_point, show_message=False, use_mesh=True, show_point=True, left_clicking=True
-                )
-            else:
-                self.plotter.disable_picking()
-        except (AttributeError, RuntimeError) as error:  # no active picker to switch
-            self.terminal_core.log("warning", f"Point picking unavailable: {error}")
+        """v7 Block 3: picks are handled by the window's own click handling (the PyVista picker competed
+        with it), snapping to real vertices; see _position_pick_click."""
+        self._position_picking = bool(enabled)
+        if enabled:
+            self.statusBar().showMessage("Click a corner (vertex) of the model to move, then the target corner.", 6000)
+
+    VERTEX_SNAP_PX = 15.0
+
+    def _part_vertices(self, part_index: int) -> np.ndarray:
+        """Real vertices of a part: its B-rep vertices, else the corners of its feature edges (cached)."""
+        part = self.parts[part_index]
+        key = (id(part.mesh), id(part.brep_shape))
+        cache = getattr(self, "_vertex_cache", {})
+        if key in cache:
+            return cache[key]
+        points = None
+        shape = part.brep_shape if part.brep_shape is not None else part.solid_shape
+        if shape is not None:
+            try:
+                from OCP.BRep import BRep_Tool
+                from OCP.TopAbs import TopAbs_VERTEX
+                from OCP.TopExp import TopExp_Explorer
+                from OCP.TopoDS import TopoDS
+
+                found = []
+                explorer = TopExp_Explorer(shape, TopAbs_VERTEX)
+                while explorer.More():
+                    p = BRep_Tool.Pnt_s(TopoDS.Vertex_s(explorer.Current()))
+                    found.append((p.X(), p.Y(), p.Z()))
+                    explorer.Next()
+                if found:
+                    points = np.unique(np.round(np.asarray(found, dtype=float), 6), axis=0)
+            except Exception:
+                points = None
+        if points is None and part.mesh is not None and part.mesh.n_points:
+            edges = part.edge_mesh if part.edge_mesh is not None and part.edge_mesh.n_points else \
+                part.mesh.extract_feature_edges(boundary_edges=True, feature_edges=True, manifold_edges=False,
+                                                non_manifold_edges=False, feature_angle=30.0)
+            points = np.unique(np.round(np.asarray(edges.points, dtype=float), 6), axis=0) if edges.n_points else \
+                np.asarray(part.mesh.points, dtype=float)
+        points = points if points is not None else np.zeros((0, 3))
+        cache[key] = points
+        self._vertex_cache = cache
+        return points
+
+    def _snap_vertex(self, position, exclude=None):
+        """(part index, vertex) of the real vertex nearest the cursor within VERTEX_SNAP_PX, or None."""
+        scale = self.plotter.interactor.devicePixelRatioF()
+        height = self.plotter.render_window.GetSize()[1]
+        click = np.array([position.x() * scale, height - position.y() * scale])
+        candidates = []
+        picked = self._pick_at(position)
+        indexes = []
+        if picked is not None and self.dataset_part_indexes.get(picked[0]) is not None:
+            indexes.append(self.dataset_part_indexes[picked[0]])
+        indexes += [i for i in range(len(self.parts)) if i not in indexes]
+        for index in indexes:
+            if exclude is not None and index == exclude:
+                continue
+            verts = self._part_vertices(index)
+            if not len(verts):
+                continue
+            display = np.asarray(self._project_world_points(verts), dtype=float)[:, :2]
+            distances = np.linalg.norm(display - click, axis=1)
+            best = int(np.argmin(distances))
+            candidates.append((float(distances[best]), index, verts[best]))
+            if index == (indexes[0] if picked is not None else None) and distances[best] <= self.VERTEX_SNAP_PX * scale:
+                break  # the part under the cursor wins
+        candidates = [c for c in candidates if c[0] <= self.VERTEX_SNAP_PX * scale]
+        if not candidates:
+            return None
+        _d, index, vertex = min(candidates, key=lambda c: c[0])
+        return index, np.asarray(vertex, dtype=float)
+
+    def _position_pick_click(self, position) -> bool:
+        hit = self._snap_vertex(position)
+        if hit is None:
+            self.statusBar().showMessage("No vertex there: click closer to a corner of a model.", 4000)
+            return False
+        index, vertex = hit
+        picks = getattr(self, "position_vertex_picks", [])
+        picks = (picks + [(index, vertex)])[-4:]
+        self.position_vertex_picks = picks
+        self._on_position_point(vertex)
+        self._draw_position_markers()
+        names = [f"{self.parts[i].name} ({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f})" for i, p in picks[-2:]]
+        step = "Now click the target vertex on the other model." if len(picks) % 2 else "Align moves the first onto the second."
+        self.picked_label.setText("Picked: " + "  →  ".join(names) + f"\n{step}")
+        return True
+
+    def _plane_point(self, position, origin, normal):
+        ray = self._viewport_ray(position)
+        if ray is None:
+            return None
+        near, far = ray
+        direction = far - near
+        denom = float(np.dot(direction, normal))
+        if abs(denom) < 1e-12:
+            return None
+        t = float(np.dot(origin - near, normal)) / denom
+        return near + t * direction
+
+    def _start_part_drag(self, position) -> bool:
+        picked = self._pick_at(position)
+        index = self.dataset_part_indexes.get(picked[0]) if picked is not None else None
+        if index is None:
+            return False
+        start = np.asarray(self.cell_picker.GetPickPosition(), dtype=float)
+        camera = self.plotter.renderer.GetActiveCamera()
+        normal = np.asarray(camera.GetDirectionOfProjection(), dtype=float)
+        verts = self._part_vertices(index)
+        grab = verts[int(np.argmin(np.linalg.norm(verts - start, axis=1)))] if len(verts) else start
+        self._part_drag = {"index": index, "start": start, "normal": normal, "grab": np.asarray(grab), "delta": np.zeros(3),
+                           "snap_part": None}
+        self.drag_mode = "part_move"
+        return True
+
+    def _update_part_drag(self, position) -> None:
+        drag = getattr(self, "_part_drag", None)
+        if drag is None:
+            return
+        point = self._plane_point(position, drag["start"], drag["normal"])
+        if point is None:
+            return
+        delta = point - drag["start"]
+        snap = self._snap_vertex(position, exclude=drag["index"])
+        drag["snap_part"] = None
+        if snap is not None:
+            delta = snap[1] - drag["grab"]  # the grabbed corner lands on the other model's vertex
+            drag["snap_part"] = snap[0]
+        drag["delta"] = delta
+        self._position_preview_for(drag["index"], matrix_translate(delta))
+        self.statusBar().showMessage(f"Move {delta[0]:+.3f}, {delta[1]:+.3f}, {delta[2]:+.3f} mm"
+                                     + (" (snapped to a vertex)" if snap is not None else "") + ". Esc cancels.", 2000)
+
+    def _finish_part_drag(self) -> None:
+        drag = getattr(self, "_part_drag", None)
+        self.drag_mode = ""
+        self._part_drag = None
+        self.plotter.remove_actor("position-preview", render=False)
+        if drag is None or float(np.linalg.norm(drag["delta"])) < 1e-9:
+            self.plotter.render()
+            return
+        part = self.parts[drag["index"]]
+        target = self.parts[drag["snap_part"]] if drag["snap_part"] is not None else None
+        carry = bool(self.carry_billet_box.isChecked()) and not (target is not None and target.role is PartRole.STOCK)
+        self._apply_transform(part, transform_part(part, matrix_translate(drag["delta"])), "Drag part", carry_billet=carry)
+
+    def _cancel_part_drag(self) -> None:
+        self._part_drag = None
+        self.drag_mode = ""
+        self.plotter.remove_actor("position-preview", render=False)
+        self.plotter.render()
+
+    def _draw_position_markers(self) -> None:
+        for k in range(4):
+            self.plotter.remove_actor(f"position-pick-{k}", render=False)
+        size = max(self._scene_extent() * 0.008, 0.4)
+        for k, (_i, point) in enumerate(getattr(self, "position_vertex_picks", [])[-2:]):
+            self.plotter.add_mesh(pv.Sphere(radius=size, center=point), color=theme_color("highlight"),
+                                  name=f"position-pick-{k}", pickable=False)
+        self.plotter.render()
 
     def _on_position_point(self, point) -> None:
         if point is None:
@@ -8710,6 +9126,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     # --- Esc: back out one layer per press ------------------------------------------------
     def escape_layered(self) -> None:
+        if getattr(self, "drag_mode", "") == "part_move":
+            self._cancel_part_drag()
+            self.statusBar().showMessage("Move cancelled.", 2000)
+            return
         if getattr(self, "_dim_picks", None) or getattr(self, "_pending_dimension", None):
             self._cancel_dimension()
             self.statusBar().showMessage("Dimension cancelled.", 2000)
@@ -9299,6 +9719,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 role=PartRole.TARGET,
             )
             part.material = material_name
+            part.placement_offset = tuple(float(v) for v in getattr(geometry, "placement_offset", (0.0, 0.0, 0.0)))
+            part.kept_file_coordinates = bool(keep_file_coordinates)
             self.parts.append(part)
             new_parts.append(part)
             unsupported.extend(getattr(geometry, "unsupported", None) or [])
@@ -9444,6 +9866,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._critical_box(self, "Stock import failed", str(error))
             return
         part_name = Path(path).name
+        target = self._billet_target(geometry.mesh.bounds)
+        geometry = self._place_billet(geometry, target)
         self._set_stock_geometry(
             part_name,
             geometry.mesh,
@@ -9455,6 +9879,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             native_brep=geometry.native_brep,
             conversion_message=geometry.solid_conversion_message,
         )
+        self.stock_part.stock_for = target.name if target is not None else ""
+        self._refresh_billet_assignment()
 
     def create_stock_box(self) -> None:
         """Add stock block(s) that fully bound the target part(s); never replaces a part.
@@ -9578,6 +10004,79 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 self.terminal_core.log("warning", message)
                 self.statusBar().showMessage(message, 8000)
 
+    # ------------------------------------------------------------ billet assignment (v7 Block 3)
+    def _target_parts(self) -> list:
+        return [p for p in self.parts if p.role is not PartRole.STOCK and p.mesh is not None and p.mesh.n_points]
+
+    def _billet_target(self, raw_bounds):
+        """The part a newly imported billet belongs to: the selected part, else the part its file
+        coordinates overlap most (compared in the part's own file coordinates), else the last imported."""
+        targets = self._target_parts()
+        if not targets:
+            return None
+        row = self.parts_list.currentRow() if hasattr(self, "parts_list") else -1
+        if 0 <= row < len(self.parts) and self.parts[row] in targets:
+            return self.parts[row]
+        raw = np.asarray(raw_bounds, dtype=float)
+
+        def overlap(part) -> float:
+            b = np.asarray(part.mesh.bounds, dtype=float) - np.repeat(np.asarray(part.placement_offset, dtype=float), 2)
+            sizes = [max(0.0, min(raw[2 * i + 1], b[2 * i + 1]) - max(raw[2 * i], b[2 * i])) for i in range(3)]
+            return sizes[0] * sizes[1] * max(sizes[2], 1e-9)
+
+        best = max(targets, key=overlap)
+        return best if overlap(best) > 0 else targets[-1]
+
+    def _place_billet(self, geometry, target):
+        """Same coordinates as its part (the part's import move is applied to the billet too); if they still
+        do not overlap, the billet goes around the part: part centred in X / Y, tops flush."""
+        if target is None or getattr(target, "kept_file_coordinates", False):
+            return geometry
+        offset = tuple(float(v) for v in getattr(target, "placement_offset", (0.0, 0.0, 0.0)))
+        if any(abs(v) > 1e-9 for v in offset):
+            geometry = offset_geometry(geometry, offset)
+        billet = np.asarray(geometry.mesh.bounds, dtype=float)
+        part = np.asarray(target.mesh.bounds, dtype=float)
+        overlaps = all(min(billet[2 * i + 1], part[2 * i + 1]) - max(billet[2 * i], part[2 * i]) > 1e-6 for i in range(3))
+        if not overlaps:
+            shift = ((part[0] + part[1]) / 2 - (billet[0] + billet[1]) / 2,
+                     (part[2] + part[3]) / 2 - (billet[2] + billet[3]) / 2,
+                     part[5] - billet[5])
+            geometry = offset_geometry(geometry, shift)
+            self.terminal_core.log("info", f"Billet placed around {target.name}: centred in X / Y, tops flush "
+                                           f"(moved {shift[0]:.3f}, {shift[1]:.3f}, {shift[2]:.3f} mm).")
+        else:
+            self.terminal_core.log("info", f"Billet assigned to {target.name} in the same coordinates.")
+        return geometry
+
+    def _refresh_billet_assignment(self) -> None:
+        combo = getattr(self, "billet_target_combo", None)
+        if combo is None:
+            return
+        stock = self.stock_part
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("(none)", "")
+        for part in self._target_parts():
+            combo.addItem(part.name, part.name)
+        current = getattr(stock, "stock_for", "") if stock is not None else ""
+        index = combo.findData(current)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.setEnabled(stock is not None)
+        combo.blockSignals(False)
+
+    def _billet_target_changed(self, _index: int) -> None:
+        if self.stock_part is None:
+            return
+        self._push_history("Assign billet")
+        self.stock_part.stock_for = str(self.billet_target_combo.currentData() or "")
+
+    def _assigned_billet(self, part):
+        stock = self.stock_part
+        if stock is not None and part is not stock and getattr(stock, "stock_for", "") == part.name:
+            return stock
+        return None
+
     def _set_stock_geometry(
         self,
         name: str,
@@ -9612,6 +10111,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._refresh_scene()
 
     def _refresh_parts(self) -> None:
+        self._refresh_billet_assignment()
         current_row = self.parts_list.currentRow()
         self.parts_list.blockSignals(True)
         self.parts_list.clear()
@@ -9866,8 +10366,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.statusBar().showMessage("Select a part or sketch entity to move.", 3000)
         return False
 
-    def _apply_transform(self, part, result: TransformResult, label: str = "Move part") -> None:
-        """Replace the part's geometry with new transformed geometry; dependents follow (one undo step)."""
+    def _apply_transform(self, part, result: TransformResult, label: str = "Move part", carry_billet: bool = True) -> None:
+        """Replace the part's geometry with new transformed geometry; dependents follow (one undo step).
+        ``carry_billet``: the part's assigned billet (and stock boxes containing it) move with it; off when
+        the part is being aligned onto the billet itself (v7 Block 3)."""
         self._push_history(label)
         index = self.parts.index(part)
         old_mesh = part.mesh
@@ -9877,8 +10379,18 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         part.brep_shape, part.solid_shape = result.brep_shape, result.solid_shape
         if part is self.stock_part:
             self.stock_mesh = part.mesh
-        # stock boxes that contained the part follow it
-        if old_bounds is not None and part is not self.stock_part:
+        # stock boxes that contained the part follow it, and its assigned billet (v7 Block 3)
+        billet = self._assigned_billet(part)
+        if carry_billet and billet is not None and billet.mesh is not None and billet.mesh.n_points:
+            ob = np.asarray(billet.mesh.bounds, dtype=float)
+            contains = old_bounds is not None and all(
+                ob[2 * i] <= old_bounds[2 * i] + 1e-6 and ob[2 * i + 1] >= old_bounds[2 * i + 1] - 1e-6 for i in range(3))
+            if not contains:  # a containing billet is moved by the loop below
+                moved = transform_part(billet, m)
+                billet.mesh, billet.edge_mesh = moved.mesh, moved.edge_mesh
+                billet.brep_shape, billet.solid_shape = moved.brep_shape, moved.solid_shape
+                self.stock_mesh = billet.mesh
+        if carry_billet and old_bounds is not None and part is not self.stock_part:
             for other in self.parts:
                 if other is part or other.role is not PartRole.STOCK or other.mesh is None or not other.mesh.n_points:
                     continue
@@ -10145,6 +10657,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.plotter.set_background(theme_color("viewport_bg"))
         if hasattr(self, "tool_preview_plotter"):
             self.tool_preview_plotter.set_background(theme_color("viewport_bg"))
+            self._refresh_tool_preview()  # v7 Block 9: redrawn in the new theme's tool colours
         self._update_status_indicator(
             self.grbl_controller is not None,
             self.grbl_capabilities is not None,
@@ -10168,15 +10681,22 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _add_origin_axes(self, axis_lengths=None) -> None:
         base = max(self._scene_extent() * 0.4, 25.0)
         lengths = axis_lengths if axis_lengths is not None else (base, base, base)
+        width = self._axis_line_width()
         for index, (axis, color) in enumerate(zip("XYZ", self._axis_colors())):
             end = [0.0, 0.0, 0.0]
             end[index] = float(lengths[index])
+            # v7 Block 8: a dark halo under each axis keeps it readable on light backgrounds and models
+            halo = self.plotter.add_mesh(
+                pv.Line((0, 0, 0), tuple(end)), color=theme_color("axis_outline"), line_width=width + 2.0,
+                name=f"origin-axis-halo-{axis}", pickable=False,
+            )
             actor = self.plotter.add_mesh(
-                pv.Line((0, 0, 0), tuple(end)), color=color, line_width=GRID_LINE_WIDTH,
+                pv.Line((0, 0, 0), tuple(end)), color=color, line_width=width,
                 name=f"origin-axis-{axis}", pickable=False,
             )
-            if actor is not None:
-                actor.SetPickable(False)
+            for item in (halo, actor):
+                if item is not None:
+                    item.SetPickable(False)
         sphere = pv.Sphere(radius=base * 0.0075, center=(0, 0, 0))
         actor = self.plotter.add_mesh(
             sphere, color=theme_color("origin"), smooth_shading=True, name="origin-point", pickable=False
@@ -10305,9 +10825,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _grid_font_px(self) -> int:
         try:
-            return max(6, min(48, int(self.settings.value("interface/grid_font_px", 11))))
+            base = max(6, min(48, int(self.settings.value("interface/grid_font_px", 11))))
         except (TypeError, ValueError):
-            return 11
+            base = 11
+        return font_px(base)  # v7 Block 8: Large text enlarges the grid / axis labels too
+
+    @staticmethod
+    def _axis_line_width() -> float:
+        """Origin-axis line width: 2 px, scaled by Large text (v7 Block 8)."""
+        from basicam.theme import FONT
+
+        return 2.0 * float(FONT["scale"])
 
     def _toggle_grid(self, _visible: bool) -> None:
         self._refresh_scene(reset_camera=False)
@@ -11647,13 +12175,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             empty.setObjectName("mutedText")
             self.operation_stack.addWidget(empty)
 
+        self._recolour_setups()
         for s_idx, setup in enumerate(self.setups):
             is_active = s_idx == self.active_setup_index
             header_btn = QPushButton(
                 f"{'▸ ' if is_active else '  '}{setup.name} · {setup.orientation} ({len(setup.operations)})"
             )
             header_btn.setStyleSheet(
-                f"text-align: left; font-weight: 700; border-left: 4px solid {setup.color};"
+                f"QPushButton {{ text-align: left; font-weight: 700; border-left: 8px solid {setup.color}; }}"
             )
             header_btn.clicked.connect(lambda checked=False, idx=s_idx: self._select_setup(idx))
             self.operation_stack.addWidget(header_btn)
@@ -11671,12 +12200,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 title.setObjectName("operationTitle")
                 row_layout.addWidget(title)
                 detail = QLabel(
-                    f"{operation.tool} · {operation.feed_mm_min:g} mm/min · "
+                    f"{operation.tool} · {getattr(operation, 'kind', '') or 'operation'} · {operation.feed_mm_min:g} mm/min · "
                     f"{operation.depth_mm:g} mm depth · {operation.target}"
                 )
-                detail.setObjectName("mutedText")
+                detail.setObjectName("operationDetail")
                 detail.setWordWrap(True)
                 row_layout.addWidget(detail)
+                token, status_text = self._operation_status(operation)
+                status = QLabel(status_text)  # v7 Block 9: status at a glance, icon and words
+                status.setObjectName("operationStatus")
+                status.setStyleSheet(f"color: {theme_color(token)}; font-weight: 700;")
+                row_layout.addWidget(status)
 
                 controls = QHBoxLayout()
                 controls.addStretch(1)
@@ -11727,11 +12261,38 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     @staticmethod
     def _style_operation_row(row, selected: bool) -> None:
-        color = getattr(row, "base_color", "#68b5e8")
+        """v7 Block 9: a thick bar in the setup colour; the selected row outlined in the accent with a light
+        tint of its setup colour; text always in the normal text colour."""
+        color = getattr(row, "base_color", "") or theme_color("highlight")
+        value = color.lstrip("#")
+        r, g, b = (int(value[i:i + 2], 16) for i in (0, 2, 4)) if len(value) == 6 else (90, 140, 220)
+        tint = f"background: rgba({r}, {g}, {b}, 0.16);" if selected else ""
+        outline = (f"border-top: 2px solid {theme_color('accent_text')}; border-right: 2px solid {theme_color('accent_text')};"
+                   f" border-bottom: 2px solid {theme_color('accent_text')};") if selected else ""
         row.setStyleSheet(
-            f"margin-left: 14px; border-left: {5 if selected else 3}px solid {color};"
-            + (f" background: {theme_color('selected_row')};" if selected else "")
+            f"QFrame#operationRow {{ margin-left: 14px; border-left: {9 if selected else 7}px solid {color}; {tint} {outline} }}"
         )
+
+    def _recolour_setups(self) -> None:
+        """Setups that carry a palette colour take the active theme's colour in the same slot (an own pick stays)."""
+        for setup in getattr(self, "setups", []):
+            index = setup_palette_index(setup.color)
+            if index is not None and SETUP_PALETTE:
+                setup.color = SETUP_PALETTE[index % len(SETUP_PALETTE)]
+
+    def _operation_status(self, operation) -> tuple[str, str]:
+        """(theme token, text) for the operation row's status line."""
+        tools = {t.name for t in getattr(self, "tools", [])}
+        if not operation.tool or operation.tool not in tools:
+            return "warning", "⚠ No tool assigned"
+        target = str(operation.target or "")
+        feat = next((f for f in self.sketch_workflow.features if target in (f.name, f.feature_id)), None)
+        if feat is not None:
+            if getattr(feat, "has_error", False):
+                return "error", "✖ Target sketch has an error"
+            if getattr(feat, "state", "defined") != "defined" and not feat.construction:
+                return "warning", "⚠ Target sketch is under-defined"
+        return "ok", "✓ Ready"
 
     def _select_operation_row(self, setup_idx: int, op_idx: int) -> None:
         self.selected_operation = (setup_idx, op_idx)
@@ -12102,20 +12663,26 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                             self.drag_mode = "dim_label"
                             return True
                     if self.sketch_mode.isChecked():
+                        if self._sketch_tool_active():
+                            # v7 Block 4 (SOLIDWORKS): with a drawing tool a press never drags existing
+                            # geometry; on a sketch point or model vertex / edge it starts the entity there,
+                            # snapped, with the coincident / on-edge relation. Press places a point; a
+                            # drag-release places the next (click-drag).
+                            self.drag_mode = "sketch_draw"
+                            self._suppress_inference = self.drag_additive
+                            self._add_sketch_click(self.drag_origin)
+                            return True
                         hit_handle = self._hit_test_sketch_handle(self.drag_origin)
-                        if hit_handle is not None:
+                        if hit_handle is not None:  # the select pointer drags sketch points
                             self._push_history("Drag sketch")
                             self.dragging_sketch = hit_handle
                             self.active_sketch_id = hit_handle[0]
                             self.drag_mode = "sketch_drag"
                             self._refresh_sketch_tree()
                             return True
-                        if self._sketch_tool_active():
-                            # Press places a point; a drag-release places the next (click-drag).
-                            self.drag_mode = "sketch_draw"
-                            self._suppress_inference = self.drag_additive
-                            self._add_sketch_click(self.drag_origin)
-                            return True
+                    if getattr(self, "drag_move_button", None) is not None and self.drag_move_button.isChecked() \
+                            and self._start_part_drag(self.drag_origin):
+                        return True
                     self.drag_mode = "select"
                     if self.drag_rubber_band is None:
                         self.drag_rubber_band = QRubberBand(
@@ -12144,6 +12711,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     return True
                 if self.drag_mode == "sketch_draw" and event.buttons() & Qt.MouseButton.LeftButton:
                     self._update_sketch_preview(position)
+                    return True
+                if self.drag_mode == "part_move" and event.buttons() & Qt.MouseButton.LeftButton:
+                    self._update_part_drag(position)
                     return True
                 if self.drag_mode == "dim_label" and event.buttons() & Qt.MouseButton.LeftButton:
                     self._move_dimension_label(self.dragging_dimension, position)
@@ -12191,8 +12761,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     end = event.position().toPoint()
                     if (end - self.drag_origin).manhattanLength() >= self.drag_threshold and self.pending_sketch_points:
                         self._add_sketch_click(end)
+                        if self.sketch_kind.currentText() == "Line":
+                            self._end_sketch_chain()  # click-drag: one line, no chain (SOLIDWORKS)
                     self._suppress_inference = False
                     self.drag_mode = ""
+                    return True
+                if self.drag_mode == "part_move" and event.button() == Qt.MouseButton.LeftButton:
+                    self._finish_part_drag()
                     return True
                 if self.drag_mode == "sketch_drag" and event.button() == Qt.MouseButton.LeftButton:
                     self.dragging_sketch = None
@@ -12207,6 +12782,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                         self.drag_rubber_band.hide()
                     if moved:
                         self._select_box(self.drag_origin, end, self.drag_additive)
+                    elif getattr(self, "_position_picking", False) and not self.sketch_mode.isChecked():
+                        self._position_pick_click(end)
                     elif self.sketch_mode.isChecked():
                         self._add_sketch_click(end)
                     else:
@@ -12729,7 +13306,57 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         world = self._world_at_work_plane(position)
         if world is None:
             return
+        world = self._apply_inference(world)
         self._update_sketch_preview_world(world, position)
+        self._draw_inference_lines(world)
+
+    def _sketch_endpoints(self) -> list:
+        points = [np.asarray(p, dtype=float) for p in self.pending_sketch_points]
+        for feat in self.sketch_workflow.features:
+            pts = np.asarray(feat.points, dtype=float)
+            if len(pts):
+                points.extend([pts[0], pts[-1]])
+        return points
+
+    def _apply_inference(self, world):
+        """v7 Block 4: dashed inference from nearby endpoints; the cursor snaps to their X / Y (in the
+        sketch plane) unless a vertex / edge snap is active or Ctrl is held."""
+        self._inference = []
+        plane = self.sketch_workflow.active_plane
+        if world is None or plane is None or self._last_snap is not None or getattr(self, "_suppress_inference", False):
+            return world
+        points = self._sketch_endpoints()
+        if not points:
+            return world
+        tolerance = self._snap_radius_px() * self._mm_per_pixel(np.asarray(world, dtype=float))
+        uv = plane.world_to_uv(np.asarray(world, dtype=float))
+        points_uv = [plane.world_to_uv(p) for p in points]
+        (u, v), sources = inference_snap(uv, points_uv, tolerance)
+        if not sources:
+            return world
+        self._inference = [plane.uv_to_world(su, sv) for su, sv in sources]
+        return plane.uv_to_world(u, v)
+
+    def _draw_inference_lines(self, world) -> None:
+        """Dashed lines from the endpoints the cursor is aligned with (built from short segments)."""
+        try:
+            self.plotter.remove_actor("sketch-inference", render=False)
+            sources = getattr(self, "_inference", [])
+            if sources and world is not None:
+                pieces = []
+                end_point = np.asarray(world, dtype=float)
+                for source in sources:
+                    start_point = np.asarray(source, dtype=float)
+                    steps = 24
+                    for k in range(0, steps, 2):
+                        a = start_point + (end_point - start_point) * (k / steps)
+                        b = start_point + (end_point - start_point) * ((k + 1) / steps)
+                        pieces.append(pv.Line(a, b))
+                self.plotter.add_mesh(pv.merge(pieces), name="sketch-inference", color=theme_color("muted"),
+                                      line_width=1, pickable=False, render=False)
+            self.plotter.render()
+        except Exception:
+            pass
 
     def _update_sketch_preview_world(self, world, position: QPoint | None = None) -> None:
         plane = self.sketch_workflow.active_plane
@@ -13159,6 +13786,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if point is None:
             self.statusBar().showMessage("The view ray is parallel to the active sketch plane.", 3500)
             return
+        if world is None:
+            point = self._apply_inference(point)
 
         kind = self.sketch_kind.currentText()
         plane = self.sketch_workflow.active_plane
@@ -13995,7 +14624,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             #partRow {{ background: {COLORS['panel_alt']}; padding: 8px; }}
             #operationRow {{ background: {COLORS['panel_alt']};
                              border: 1px solid {COLORS['line']}; }}
-            #operationTitle {{ font-weight: 700; }}
+            #operationTitle {{ font-weight: 700; color: {COLORS['text']}; }}
+            #operationDetail {{ color: {COLORS['text']}; font-size: {font_px(11)}px; font-weight: 400; }}
             #divider {{ color: {COLORS['line']}; max-height: 1px; }}
             QPushButton {{ background: {COLORS['panel_alt']}; border: 1px solid {COLORS['line']};
                            padding: 7px 9px; min-height: 19px; }}
@@ -14041,6 +14671,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             QHeaderView::section {{ background: {COLORS['panel_alt']}; color: {COLORS['text']};
                                     border: 0; border-right: 1px solid {COLORS['line']}; padding: 4px;
                                     font-weight: 700; }}
+            #previewBanner {{ background: {COLORS['selected_row']}; border-bottom: 1px solid {COLORS['line']}; }}
             QToolTip {{ background: {COLORS['panel']}; color: {COLORS['text']};
                         border: 1px solid {COLORS['line']}; padding: 4px; }}
             QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px;

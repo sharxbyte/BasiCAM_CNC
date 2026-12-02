@@ -2,8 +2,9 @@
 
 Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks), roadmap v3
 (11 pre-release fixes), roadmap v4 (12 machine-operation fixes), roadmap v5 (Setup / Machine split, background
-jobs, machine auxiliaries) and roadmap v6 (tabbed machine panel, preflight tab, DRO, accessibility),
-and the safety boundaries it keeps.
+jobs, machine auxiliaries), roadmap v6 (tabbed machine panel, preflight tab, DRO, accessibility) and roadmap
+v7 (the owner's 1.3.0 review: setup on connect, billet and positioning, SOLIDWORKS-like sketching, tool shapes,
+connection, axis and light-mode colours), and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
@@ -52,6 +53,8 @@ and the safety boundaries it keeps.
 | Motion guard | `motion_guard.py` | Tool-envelope checks for moves and programs (HARD / KEEPOUT / COLLISION / SOFT), multi-axis joint moves, tool changes |
 | Tool changers | `tool_changer.py` | Changer types, pockets, tool table, change blocks (T/M6 + G43 or M0) |
 | Auxiliaries and usage | `auxiliaries.py`, `aux_editor.py`, `usage_tracking.py` | Air, gas, coolant, fluid, water, vacuum, dust, fumes, set per machine (only those ticked in Machine settings exist anywhere); consumable counters and maintenance thresholds |
+| Machine setup | `machine_setup.py` | First-connect Machine setup window prefilled from `$$` / `$I`, saved to the machine |
+| Colour vision | `color_vision.py` | Deuteranopia / protanopia simulation, colour difference and contrast checks for the palettes |
 | Background jobs | `background_job.py`, `program_pump.py` | Keep running in the background / pause with retract and exact-line resume; streaming on its own thread; workflow tabs; running-job KEEP OUT instance |
 | 2D cutting | `process_params.py`, `cut_features.py` | Cut charts, kerf compensation, safe leads, tabs / micro-joints, pierces, flash cutting, cut order, taper, beam checks |
 | Rotary | `rotary_devices.py`, `wrapping.py`, `job_type.py` | Rotary devices, wrapped and indexed work, flat / round / on a 3D object |

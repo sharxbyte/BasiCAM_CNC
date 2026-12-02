@@ -197,3 +197,19 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 - [ ] Accessibility > Colour vision: Deuteranopia and Protanopia each change the axis colours in the DRO, the 3D view and the triad, and the three axes stay easy to tell apart for that type.
 - [ ] Brightness and contrast sliders change the window live; Reset returns to normal. Large text enlarges the text and the DRO; nothing in the header is cut off.
+
+## 24. v7: preview tabs, DRO, setup on connect, connection
+
+- [ ] Before the preflight, click Controller / Jog / Overrides: each opens, its controls are greyed under the Preview banner, Go to Preflight returns to the Preflight tab.
+- [ ] The DRO shows X | Y | Z | spindle side by side.
+- [ ] First connect of a new machine: Machine setup opens prefilled with the controller's travel, rates, homing and spindle range; Save stores them; the next connect does not ask.
+- [ ] Leave the machine idle for a minute: it stays connected; if the axes go limp after moves, the Controller tab explains `$1`; Keep motors powered (`$1=255`) keeps them holding.
+- [ ] Unplug the USB cable: "Connection lost" appears with Reconnect; plug it back in and Reconnect. (On Windows, turn off USB selective suspend in the power plan if the port drops by itself.)
+
+## 25. v7: billet, positioning, sketching, tools
+
+- [ ] Import a part, then its billet from the same CAD file origin: they overlap as designed and Billet for shows the part.
+- [ ] Position > Pick points: clicks snap to corners (marker); Vertex to vertex puts the part's corner exactly on the billet's corner, and the billet does not move.
+- [ ] Move by dragging: the part follows the mouse and snaps to the billet's corners; Esc cancels.
+- [ ] Sketch on a face, Line: click on a model corner starts the line there; click, click chains; a drag draws one line.
+- [ ] Tool inventory: T-slot / dovetail necks plain grey, fly cutter round with an insert, reamer straight; the title-bar X closes the window (asks only with unapplied edits).

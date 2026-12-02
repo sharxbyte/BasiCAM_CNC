@@ -105,9 +105,12 @@ def clamp_position(window: QWidget, area: QRect | None = None) -> None:
 def make_working_window(dialog: QDialog) -> None:
     """A working window (inventory, editor, nesting...): minimise / maximise buttons and a size grip."""
     flags = dialog.windowFlags()
-    flags |= Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
-    flags &= ~Qt.WindowType.WindowContextHelpButtonHint
+    flags |= (Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowSystemMenuHint
+              | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
     dialog.setWindowFlags(flags)
+    # v7 Block 10: cause of the greyed-out X: in PySide6 "flags &= ~Qt.WindowType.WindowContextHelpButtonHint"
+    # builds a truncated mask that also cleared WindowCloseButtonHint (0x08000000); clear only that one hint
+    dialog.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
     dialog.setSizeGripEnabled(True)
 
 

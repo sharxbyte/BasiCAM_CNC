@@ -224,6 +224,9 @@ class MachineProfile:
     spindle_reverse: bool = False  # M4 allowed
     spindle_spinup_s: float = 2.0  # dwell after M3 before cutting
     pause_retract_mm: float = 5.0  # v5 Block 2: Pause lifts the tool this far (never above the Z limit)
+    setup_done: bool = False  # v7 Block 6: Machine setup saved (asked on first connect until then)
+    setup_never_ask: bool = False  # "don't ask again for this machine"
+    motor_hold: bool = False  # v7 Block 7: the owner chose Keep motors powered ($1=255)
 
     def rotary_device(self) -> RotaryDevice | None:
         if not self.rotary_devices:

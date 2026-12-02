@@ -9,7 +9,7 @@ from basicam.tooling import ToolDefinition, create_tool_mesh, default_tool_inven
 class ToolingTests(unittest.TestCase):
     def test_default_cutter_families_generate_3d_envelopes(self) -> None:
         tools = default_tool_inventory()
-        self.assertGreaterEqual(len(tools), 14)
+        self.assertGreaterEqual(len(tools), 13)  # v7: the groove cutter became a T-slot cutter
         for tool in tools:
             with self.subTest(tool=tool.tool_type):
                 mesh = create_tool_mesh(tool)
