@@ -31,7 +31,8 @@ def _polygon_sides(variant: str) -> int:
         return 6
 
 
-def preview_geometry(tool: str, variant: str, points: list, cursor, plane: SketchPlane) -> np.ndarray | None:
+def preview_geometry(tool: str, variant: str, points: list, cursor, plane: SketchPlane,
+                     corner_radius: float = 0.0) -> np.ndarray | None:
     """Polyline (N, 3) of the entity being drawn, from its placed points and the cursor."""
     if cursor is None or plane is None:
         return None
@@ -70,7 +71,8 @@ def preview_geometry(tool: str, variant: str, points: list, cursor, plane: Sketc
             if length < 1e-9:
                 return None
             half = abs(float(np.dot(uc - u1, np.array([-axis[1], axis[0]]) / length)))
-            return sample_slot(pts[0], pts[1], max(2.0 * half, 1e-3), plane)[1]
+            style = "square" if str(variant).startswith("Square") else "round"
+            return sample_slot(pts[0], pts[1], max(2.0 * half, 1e-3), plane, style, corner_radius)[1]
         if tool == "Polygon":
             return sample_polygon(first, cursor, _polygon_sides(variant), plane)[1]
         if tool == "Spline":
@@ -124,6 +126,7 @@ SNAP_RELATION = {
     "OnCurve": "on_curve",
     "ModelVertex": "anchor_model",
     "ModelEdge": "on_edge",
+    "Origin": "anchor_origin",
     "Edge": "anchor_model",
 }
 

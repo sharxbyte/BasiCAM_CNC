@@ -38,7 +38,7 @@ connection, axis and light-mode colours), and the safety boundaries it keeps.
 | Materials and stock | `materials.py`, `stock.py`, `part_materials_dialog.py` | Material library, block / sheet / plate / bar / tube stock, per-part material and thickness |
 | Sketch solving | `sketch_solver.py`, `sketch_dialogs.py` | python-solvespace wrapper, relations (incl. collinear, symmetric, on-edge, on-curve, equal radius), dimensions, drag to explore, last good state |
 | Sketch drawing | `sketch_interaction.py` | Rubber-band previews, cursor readouts, chaining, relation inference, typed values |
-| Smart Dimension | `sketch_dimensions.py` | Dimension type inference, safe arithmetic parser, label geometry |
+| Smart Dimension | `sketch_dimensions.py`, `dimension_modify.py` | Type inference with the live horizontal / vertical / aligned rule and dead band, angle quadrant, arc length / angle, circle min / max, line angle, slot width and corner radius; safe arithmetic parser; label geometry with arrows; the Modify box (step, Rebuild, Reverse direction) |
 | Sketch tools | `sketch_tools.py` | Trim, extend, offset, mirror, fillet, chamfer, convert entities, move / copy, fully define |
 | Contours | `contours.py` | Regions with islands, open chains, drill points, Check Sketch, pocket rings, compensated profiles |
 | Toolpath sketches | `toolpath_sketch.py`, `surfacing.py` | Assign tool on a surface: envelope outside the surface (flat, ball, bull, V-bit), rounding away from the material, shortest-rapid ordering, rough + finish |
@@ -61,6 +61,10 @@ connection, axis and light-mode colours), and the safety boundaries it keeps.
 | Nesting | `nesting.py` | True-shape bottom-left nesting with part-in-hole, rotation toggle, grain lock, groups |
 | Lathe | `turning_setup.py`, `machine_bodies.py`, `turning.py`, `lathe_tools.py`, `bar_feed.py` | Turning setup (off-centre), moving keep-outs, turning operations and lathe post, bar feeders |
 | Positioning | `transforms.py` | Translate, rotate, align, work frame (new geometry, exact undo) |
+| View axes | `scene_axes.py` | Origin axes with depth offsets so the outline and the grid never cover the colour |
+| Tool holding | `tool_holding.py`, `tool_holding_ui.py` | ER8-ER40, split collets, drill chucks and custom holders: clamping ranges, nut envelope, the reason a shank cannot be held; machine setting editor |
+| Machine table | `machine_table.py`, `machine_table_ui.py` | Optional table with T-slots (T6-T14 presets), slot snapping, clamp presets, the table floor for the motion guard, parts on fixtures |
+| Patterns | `patterns.py` | Rectangular (last row / column, fill-to-area, caps), circular and polygon placements with whole-number counts and switched-off positions |
 | Tools | `tooling.py`, `tooling_ui.py` | Tool model measured from the tip (cutting / flute length, neck and reach, corner radius, taper, helix), generated profiles, preview with flutes and dimensions, inventory saved on every change |
 | Tool assignment | `assignments.py` | Assignment rules and memory, sketch status, generation gate |
 | Cycle time | `cycle_time.py` | Live estimate, multiplier rules, GRBL overrides, F-word scaling, tool-change time, rotary surface distance |
@@ -72,7 +76,9 @@ connection, axis and light-mode colours), and the safety boundaries it keeps.
 
 - Simultaneous 5-axis contouring is not supported (3+2 positional only). Sinker EDM, text-to-curves and image engraving are not in this version.
 - Streaming runs over the GRBL protocol (GRBL, grblHAL, FluidNC); other controllers get G-code files to run on their own software.
-- Flute helix geometry is not modelled; tool envelopes come from the tool inventory.
+- Flute helix geometry is not modelled; tool envelopes come from the tool inventory. Holder nut sizes are nominal catalogue values.
+- Feature patterns hold their spacing in the pattern (editing it remakes the copies), not as sketch dimensions; circles in a pattern keep the source size by an equal-radius relation.
+- Clamps are boxes aligned with the table axes; a whole line dropped with its midpoint on a model point moves there but adds no relation (an end dropped on a target does).
 - Surfacing works on a height map from above; undercuts cannot be machined in 3 axes.
 - The lathe stock-removal simulation is 2D (half-profile); machine bodies are drawn where they stand, not animated along the program.
 - Contour hover-highlighting in the view is not implemented: pick targets in the sketch tree or with Pick sketch feature.

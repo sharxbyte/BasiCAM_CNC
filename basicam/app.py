@@ -85,6 +85,7 @@ from basicam.kill_button import KillButton
 from basicam.toggle_switch import ToggleSwitch
 from basicam.flow_layout import FlowLayout
 from basicam.dro_widget import DroWidget
+from basicam.scene_axes import AXIS_OFFSET_UNITS, GRID_OFFSET_UNITS, draw_axis_lines, set_line_offset
 from basicam.highlight_tabs import HighlightTabWidget
 from basicam.wheel_guard import mark_no_wheel_edits
 from basicam.background_job import (LeaveMachineModeDialog, OpenDuringJobDialog, bounds_union,
@@ -142,7 +143,7 @@ from basicam.setups import MachiningSetup
 from basicam.theme import ACTIVE_SETUP_PALETTE as SETUP_PALETTE  # follows the theme (v7 Block 9)
 from basicam.theme import setup_palette_index
 from basicam.stock_analysis import RoughingAnalysis
-from basicam.tooling import ToolDefinition, create_tool_mesh, default_tool_inventory, migrate_library_entries
+from basicam.tooling import ToolDefinition, count_label, create_tool_mesh, default_tool_inventory, migrate_library_entries
 from basicam.sketch_workflow import (
     ParametricSketchFeature,
     SketchDimension,
@@ -159,6 +160,8 @@ from basicam.sketch_workflow import (
     sample_polygon,
     sample_rectangle_three_points,
     sample_slot,
+    SLOT_SQUARE,
+    slot_is_square,
     sample_three_point_arc,
 )
 from basicam.cam_features import validate_gcode_program
@@ -540,6 +543,9 @@ class WorkspaceBundleMixin:
             from dataclasses import asdict as _asdict
 
             extras["fixtures"] = [_asdict(f) for f in manager.fixtures]
+        extras["table_clamps"] = [c.to_dict() for c in getattr(self, "table_clamps", [])]  # v8 Block 7
+        extras["part_supports"] = dict(getattr(self, "part_supports", {}))
+        extras["patterns"] = [p.to_dict() for p in getattr(self, "patterns", [])]  # v8 Block 8
         if hasattr(self, "assignment_ledger"):
             extras["tool_assignments"] = self.assignment_ledger.to_dict()
         if getattr(self, "gcode_progress", None):
@@ -570,6 +576,18 @@ class WorkspaceBundleMixin:
         self.stock_spec = StockSpec.from_dict(saved_spec) if isinstance(saved_spec, dict) else None
         if "fixtures" in self._loaded_extras and hasattr(self, "fixture_manager"):
             self._load_fixtures(self._loaded_extras.get("fixtures") or [])
+        from basicam.machine_table import PlacedClamp
+
+        self.table_clamps = [PlacedClamp.from_dict(c) for c in self._loaded_extras.get("table_clamps") or []]
+        self.part_supports = {str(k): dict(v) for k, v in dict(self._loaded_extras.get("part_supports") or {}).items()}
+        from basicam.patterns import PatternSpec
+
+        self.patterns = [PatternSpec.from_dict(p) for p in self._loaded_extras.get("patterns") or []]
+        if hasattr(self, "pattern_list"):
+            self._editing_pattern = None
+            self._refresh_pattern_list()
+        if hasattr(self, "table_items_list"):
+            self._refresh_table_items()
         if hasattr(self, "stock_kind_label"):
             self._refresh_stock_kind_label()
         self.sketch_notes ={str(k): str(v) for k, v in dict(self._loaded_extras.get("sketch_notes", {})).items()}
@@ -951,6 +969,7 @@ class CamWorkspaceTabsMixin:
         self.fixtures_list = QListWidget()
         self.fixtures_list.setMaximumHeight(100)
         layout.addWidget(self.fixtures_list)
+        layout.addWidget(self._build_table_items_box())
 
         check_btn = QPushButton("Check Collisions && Envelope")
         check_btn.clicked.connect(self._on_check_collisions_envelope_clicked)
@@ -1040,7 +1059,7 @@ class CamWorkspaceTabsMixin:
         self.tool_library_combo.blockSignals(True)
         self.tool_library_combo.clear()
         for index, tool in enumerate(getattr(self, "tools", []) or []):
-            self.tool_library_combo.addItem(f"{tool.name} (Ø{tool.diameter_mm:g} mm, {tool.flute_count} fl)", index)
+            self.tool_library_combo.addItem(f"{tool.name} (Ø{tool.diameter_mm:g} mm, {tool.flute_count} {count_label(tool.tool_type).lower()})", index)
         found = next((i for i, tool in enumerate(getattr(self, "tools", []) or []) if tool.name == current), 0)
         if self.tool_library_combo.count():
             self.tool_library_combo.setCurrentIndex(found)
@@ -1058,7 +1077,7 @@ class CamWorkspaceTabsMixin:
         tool = self.apply_inventory_tool(index) if isinstance(index, int) else None
         if tool is not None:
             self.speeds_readout.setPlainText(
-                f"Loaded {tool.name}\nDiameter: {tool.diameter_mm:g} mm | Flutes: {tool.flute_count} | Type: {tool.tool_type}"
+                f"Loaded {tool.name}\nDiameter: {tool.diameter_mm:g} mm | {count_label(tool.tool_type)}: {tool.flute_count} | Type: {tool.tool_type}"
             )
 
     def _on_calc_feeds_speeds_clicked(self) -> None:
@@ -1476,6 +1495,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._click_snaps: list = []  # snap of each placed click of the entity in progress
         self._last_snap = None
         self._typed_value = ""  # digits typed while drawing (length / radius)
+        self._slot_from_line: str | None = None  # v8 Block 3: the line a slot is being made around
         self._last_cursor_world: np.ndarray | None = None
         self._suppress_inference = False  # Ctrl held: no automatic relations
         self._model_snap_cache: dict = {}
@@ -1484,6 +1504,17 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._pending_dimension: dict | None = None  # placed, waiting for its value
         self._dimension_editor = None
         self._editing_dimension: tuple[str, str] | None = None
+        self.table_clamps: list = []  # v8 Block 7: clamps placed on the table for this job (machine coordinates)
+        self.patterns: list = []  # v8 Block 8: editable patterns (patterns.PatternSpec), saved with the project
+        self._pattern_mouse: dict | None = None
+        self._pattern_focus: dict | None = None
+        self.part_supports: dict = {}  # part name -> {"fixture", "mode", "depth", "locked"}
+        self._table_placing: dict | None = None  # Place clamp / Place fixture in progress
+        self._dim_live: dict | None = None  # v8 Block 2: the dimension following the cursor before the lock
+        self._dim_session: dict | None = None  # the open Modify box (geometry before it, the new dimension)
+        self._dim_shift_clicks: dict = {}
+        self._dim_hover_key = None
+        self._dimension_hold: list = []
         self.dragging_dimension: tuple[str, str] | None = None
         self.active_sketch_id: str | None = None
         self.dragging_sketch: tuple[str, int] | None = None
@@ -1796,13 +1827,22 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 tools = [ToolDefinition.from_dict(item) for item in json.loads(serialized)]
             except (TypeError, ValueError, KeyError):
                 self.settings.remove("tools/inventory")
+        fresh = tools is None
         if tools is None:
-            tools = default_tool_inventory()
+            tools = default_tool_inventory(self._machine_holding())  # v8 Block 6: tools that fit the holder
+        if fresh:  # a new install has no old "Tools & Speeds" list to bring over (no holder: no tools)
+            self.settings.setValue("tools/library_migrated", True)
         if not self.settings.value("tools/library_migrated", False, type=bool):
             # v3 Block 3: the old separate "Tools & Speeds" list joins the inventory once; a tool the
             # owner deletes afterwards is not added again.
             tools = migrate_library_entries(tools, DEFAULT_TOOL_LIBRARY)
             self.settings.setValue("tools/library_migrated", True)
+        if not self.settings.value("tools/v8_defaults_migrated", False, type=bool):
+            from basicam.tooling import update_old_defaults
+
+            if any([update_old_defaults(tool) for tool in tools]):
+                self.settings.setValue("tools/inventory", json.dumps([tool.to_dict() for tool in tools]))
+            self.settings.setValue("tools/v8_defaults_migrated", True)
         if not self.settings.value("tools/v7_shapes_migrated", False, type=bool):
             # v7 Block 5: straight-fluted types lose the old blanket 30° helix (the owner's other values stay)
             from basicam.tooling import STRAIGHT_FLUTE_TYPES
@@ -1986,6 +2026,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self.tools, self, machine_store=self.machine_store, material_store=self.material_store,
             connect_callback=self.connect_machine_profile, is_connected=self._machine_is_connected,
             on_change=self._set_tool_inventory, inches=self.units.display is LengthUnit.INCHES,
+            holding=self._machine_holding(),
         )
         if isinstance(tab, str) and getattr(dialog, "tabs", None) is not None:
             for index in range(dialog.tabs.count()):
@@ -1998,6 +2039,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             if updated is not None:
                 self.current_machine = updated
                 self._sync_machine_profile()
+                self._offer_holding_defaults()  # a holder set in machine settings brings its tools
 
     # ------------------------------------------------------------ machines (Block 5)
     def _refresh_machine_combo(self) -> None:
@@ -2070,6 +2112,42 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             index = self.tool_name.findText(str(state["tool"]))
             if index >= 0:
                 self.tool_name.setCurrentIndex(index)
+
+    # --- v8 Block 6: tool holding -----------------------------------------------------------
+    def _machine_holding(self) -> dict | None:
+        """The current machine's tool holding (None without a machine: no holder check)."""
+        machine = getattr(self, "current_machine", None)
+        return dict(getattr(machine, "tool_holding", {}) or {}) if machine is not None else None
+
+    def _ask_add_holding_defaults(self, machine, tools: list) -> bool:
+        from basicam.tool_holding import normalise
+
+        names = "\n".join(f"  {t.name}" for t in tools[:12]) + ("\n  ..." if len(tools) > 12 else "")
+        answer = QMessageBox.question(
+            self, "Tools for this machine",
+            f"{machine.name} holds tools in {normalise(machine.tool_holding)['system']}. Add the {len(tools)} common "
+            f"tools that fit it to the inventory?\n\n{names}\n\nYour own tools are not changed or removed.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _offer_holding_defaults(self) -> int:
+        """Switching to a machine with a tool holding set: offer (once) to add the default tools that fit
+        it. Only adds; the owner's tools stay as they are. Returns how many were added."""
+        machine = getattr(self, "current_machine", None)
+        if machine is None or not getattr(machine, "tool_holding", None):
+            return 0
+        from basicam.tool_holding import normalise
+
+        key = f"tools/holding_defaults_offered/{machine.machine_id}/{normalise(machine.tool_holding)['system']}"
+        if self.settings.value(key, False, type=bool):
+            return 0
+        self.settings.setValue(key, True)
+        names = {t.name for t in getattr(self, "tools", [])}
+        missing = [t for t in default_tool_inventory(machine.tool_holding) if t.name not in names]
+        if not missing or not self._ask_add_holding_defaults(machine, missing):
+            return 0
+        self._set_tool_inventory(list(self.tools) + missing)
+        return len(missing)
 
     def _sync_machine_profile(self) -> None:
         profile = self.current_machine.kinematics_profile() if self.current_machine else MachineKinematicsProfile()
@@ -2228,6 +2306,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if load_state:
             self._load_machine_state()
         self._sync_machine_profile()
+        self._offer_holding_defaults()
         if machine is not None and machine.port and self.grbl_controller is None and hasattr(self, "port_combo"):
             if self.port_combo.findData(machine.port) >= 0:  # preselect its port and baud rate
                 self._apply_machine_port(machine)
@@ -4418,6 +4497,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._sync_machine_profile()
             self._refresh_machine_combo()
             self.terminal_core.log("info", f"Machine setup saved to {machine.name}.")
+            self._offer_holding_defaults()  # the holder just defined brings its default tools
             if dialog.soft_limits.isChecked():
                 self._open_soft_limit_wizard()
         elif dialog.choice == "never":
@@ -5149,6 +5229,1258 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             except TypeError:
                 continue
         self._refresh_fixtures_list()
+
+    # --- v8 Block 7: the machine table, clamps, fixtures and parts on fixtures ------------------
+    def _table_spec(self):
+        from basicam.machine_table import TableSpec
+
+        machine = getattr(self, "current_machine", None)
+        return TableSpec.from_dict(getattr(machine, "table", {}) or {}) if machine is not None else None
+
+    def _wco(self) -> np.ndarray:
+        return np.asarray(self.motion_guard.work_offset(), dtype=float) if hasattr(self, "motion_guard") else np.zeros(3)
+
+    def _build_table_items_box(self) -> QWidget:
+        from basicam.machine_table import CLAMP_PRESETS
+
+        box = QGroupBox("Table, clamps and fixtures")
+        layout = QVBoxLayout(box)
+        row = QHBoxLayout()
+        self.clamp_preset_combo = QComboBox()
+        self.clamp_preset_combo.addItems(list(CLAMP_PRESETS))
+        row.addWidget(self.clamp_preset_combo, 1)
+        self.place_clamp_btn = QPushButton("Place clamp")
+        self.place_clamp_btn.setToolTip("The clamp follows the mouse with its stud in the nearest T-slot; click to place it.")
+        self.place_clamp_btn.clicked.connect(lambda: self._start_table_placing("clamp"))
+        row.addWidget(self.place_clamp_btn)
+        self.place_fixture_btn = QPushButton("Place fixture")
+        self.place_fixture_btn.clicked.connect(lambda: self._start_table_placing("fixture"))
+        row.addWidget(self.place_fixture_btn)
+        layout.addLayout(row)
+        self.table_items_list = QListWidget()
+        self.table_items_list.setMaximumHeight(110)
+        self.table_items_list.currentRowChanged.connect(self._table_item_selected)
+        layout.addWidget(self.table_items_list)
+        sizes = QGridLayout()
+        self.table_item_fields = {}
+        for i, (key, title) in enumerate((("x", "X"), ("y", "Y"), ("z", "Z"), ("length", "Length"), ("width", "Width"),
+                                          ("height", "Height"))):
+            spin = self._double_spin(0.0, -5000.0, 5000.0, 2)
+            sizes.addWidget(QLabel(title), i // 3 * 2, i % 3)
+            sizes.addWidget(spin, i // 3 * 2 + 1, i % 3)
+            self.table_item_fields[key] = spin
+        layout.addLayout(sizes)
+        buttons = QHBoxLayout()
+        for text, slot in (("Apply size / position", self._apply_table_item_fields), ("Duplicate", self._duplicate_table_item),
+                           ("Remove", self._remove_table_item)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        support = QFormLayout()
+        self.support_part_combo = QComboBox()
+        support.addRow("Part / stock", self.support_part_combo)
+        self.support_fixture_combo = QComboBox()
+        support.addRow("On fixture", self.support_fixture_combo)
+        self.support_mode_combo = QComboBox()
+        self.support_mode_combo.addItem("On its top face", "top")
+        self.support_mode_combo.addItem("Inset (depth below)", "inset")
+        support.addRow("Placement", self.support_mode_combo)
+        self.support_depth = self._double_spin(0.0, -1000.0, 1000.0, 3)
+        self.support_depth.setToolTip("Inset: from the fixture's top to the part's top (how far the part stands above it).")
+        support.addRow("Depth", self.support_depth)
+        self.support_lock = QCheckBox("Lock to fixture")
+        self.support_lock.setToolTip("The part (and its billet) moves with the fixture and cannot be moved on its own.")
+        support.addRow("", self.support_lock)
+        layout.addLayout(support)
+        place_row = QHBoxLayout()
+        on_fixture = QPushButton("Place on fixture")
+        on_fixture.clicked.connect(self._place_selected_on_fixture)
+        place_row.addWidget(on_fixture)
+        on_table = QPushButton("Rest on table")
+        on_table.clicked.connect(self._rest_selected_on_table)
+        place_row.addWidget(on_table)
+        layout.addLayout(place_row)
+        return box
+
+    def _start_table_placing(self, kind: str) -> None:
+        from basicam.machine_table import PlacedClamp, clamp_size
+
+        spec = self._table_spec()
+        if kind == "clamp":
+            preset = self.clamp_preset_combo.currentText() if hasattr(self, "clamp_preset_combo") else "Step clamp"
+            length, width, height = clamp_size(preset, spec.slot_opening_mm if spec is not None else 8.0)
+            item = PlacedClamp(f"Clamp {len(self.table_clamps) + 1}", preset, length_mm=length, width_mm=width, height_mm=height)
+        else:
+            item = WorkholdingFixture(fixture_id=f"FIX_{len(self.fixture_manager.fixtures) + 1:02d}",
+                                      name=f"Fixture {len(self.fixture_manager.fixtures) + 1}", kind="Fixture Plate",
+                                      dimensions_mm=(80.0, 60.0, 20.0), keep_out=False, machine_absolute=True)
+        self._table_placing = {"kind": kind, "item": item}
+        where = "into the nearest T-slot" if spec is not None else "on the table plane"
+        self.statusBar().showMessage(f"Place {kind}: it follows the mouse {where}; click to place, Esc cancels.", 6000)
+
+    def _cancel_table_placing(self) -> None:
+        self._table_placing = None
+        if hasattr(self, "plotter"):
+            self.plotter.remove_actor("table-item-preview", render=True)
+        self.statusBar().showMessage("Placing cancelled.", 2000)
+
+    def _table_point_at(self, position: QPoint):
+        """The mouse on the table top (machine coordinates), or on Z 0 of the work without a table."""
+        spec = self._table_spec()
+        wco = self._wco()
+        z_scene = (spec.top_z_mm - wco[2]) if spec is not None else 0.0
+        point = self._ray_point_at_z(position, z_scene)
+        return None if point is None else point + wco
+
+    def _ray_point_at_z(self, position: QPoint, z_scene: float):
+        """Where the view ray through the mouse meets the horizontal plane at ``z_scene`` (view coordinates)."""
+        scale = self.plotter.interactor.devicePixelRatioF()
+        height = self.plotter.render_window.GetSize()[1]
+        renderer = self.plotter.renderer
+        points = []
+        for depth in (0.0, 1.0):
+            renderer.SetDisplayPoint(float(position.x() * scale), float(height - position.y() * scale), depth)
+            renderer.DisplayToWorld()
+            world = np.asarray(renderer.GetWorldPoint(), dtype=float)
+            if abs(world[3]) < 1e-12:
+                return None
+            points.append(world[:3] / world[3])
+        near, far = points
+        ray = far - near
+        if abs(ray[2]) < 1e-12:
+            return None
+        t = (z_scene - near[2]) / ray[2]
+        return near + ray * t
+
+    def _snapped_table_item(self, machine_point):
+        """The item being placed, at the mouse (a clamp's stud snapped into the nearest slot)."""
+        from basicam.machine_table import snap_clamp
+
+        placing = self._table_placing
+        spec = self._table_spec()
+        item = placing["item"]
+        x, y = float(machine_point[0]), float(machine_point[1])
+        if placing["kind"] == "clamp":
+            return snap_clamp(spec, item, x, y)
+        z = spec.top_z_mm if spec is not None else float(machine_point[2])
+        if spec is not None:
+            hit = spec.nearest_slot(x, y)
+            if hit is not None:  # a fixture's centre snaps onto a slot line too, and slides along it
+                x, y = hit[1][0], hit[1][1]
+        item.position_mm = (x, y, z)
+        return item
+
+    def _item_box(self, kind: str, item) -> tuple:
+        spec = self._table_spec()
+        if kind == "clamp":
+            return item.box(spec.slot_direction if spec is not None else "X")
+        px, py, pz = item.position_mm
+        dx, dy, dz = item.dimensions_mm
+        return (px - dx / 2, px + dx / 2, py - dy / 2, py + dy / 2, pz, pz + dz)
+
+    def _table_preview_at(self, machine_point) -> None:
+        placing = self._table_placing
+        if not placing:
+            return
+        item = self._snapped_table_item(machine_point)
+        x0, x1, y0, y1, z0, z1 = self._item_box(placing["kind"], item)
+        wco = self._wco()
+        box = pv.Box(bounds=(x0 - wco[0], x1 - wco[0], y0 - wco[1], y1 - wco[1], z0 - wco[2], z1 - wco[2]))
+        colour = theme_color("keepout" if placing["kind"] == "clamp" else "fixture")
+        self.plotter.add_mesh(box, color=colour, opacity=0.45, name="table-item-preview", pickable=False, render=True)
+
+    def _table_place_at(self, machine_point):
+        """The click: the clamp / fixture is placed where it is shown (one undo step)."""
+        placing = self._table_placing
+        if not placing:
+            return None
+        item = self._snapped_table_item(machine_point)
+        self._push_history("Place clamp" if placing["kind"] == "clamp" else "Place fixture")
+        if placing["kind"] == "clamp":
+            self.table_clamps.append(item)
+        else:
+            self.fixture_manager.add_fixture(item)
+            self._refresh_fixtures_list()
+        self._table_placing = None
+        self.plotter.remove_actor("table-item-preview", render=False)
+        self._refresh_table_items()
+        self._refresh_scene(reset_camera=False)
+        self.statusBar().showMessage(f"{item.name} placed. Set its size and position below, or drag the fields.", 4000)
+        return item
+
+    def _table_items(self) -> list[tuple[str, object]]:
+        out = [("clamp", c) for c in self.table_clamps]
+        out += [("fixture", f) for f in self.fixture_manager.fixtures if not getattr(f, "keep_out", False)]
+        return out
+
+    def _refresh_table_items(self) -> None:
+        widget = getattr(self, "table_items_list", None)
+        if widget is None:
+            return
+        widget.blockSignals(True)
+        widget.clear()
+        for kind, item in self._table_items():
+            if kind == "clamp":
+                where = f"slot {item.slot_index + 1}" if item.slot_index >= 0 else "free"
+                widget.addItem(f"{item.name} · {item.preset} · {where}")
+            else:
+                widget.addItem(f"{item.name} · fixture")
+        widget.blockSignals(False)
+        if hasattr(self, "support_fixture_combo"):
+            self.support_fixture_combo.clear()
+            for fixture in self.fixture_manager.fixtures:
+                if not getattr(fixture, "keep_out", False):
+                    self.support_fixture_combo.addItem(fixture.name, fixture.fixture_id)
+        if hasattr(self, "support_part_combo"):
+            self.support_part_combo.clear()
+            for part in self.parts:
+                self.support_part_combo.addItem(part.name)
+
+    def _table_item_selected(self, row: int) -> None:
+        items = self._table_items()
+        if not 0 <= row < len(items):
+            return
+        kind, item = items[row]
+        if kind == "clamp":
+            values = {"x": item.x_mm, "y": item.y_mm, "z": item.z_mm, "length": item.length_mm, "width": item.width_mm,
+                      "height": item.height_mm}
+        else:
+            (px, py, pz), (dx, dy, dz) = item.position_mm, item.dimensions_mm
+            values = {"x": px, "y": py, "z": pz, "length": dx, "width": dy, "height": dz}
+        for key, spin in self.table_item_fields.items():
+            spin.setValue(float(values[key]))
+
+    def _apply_table_item_fields(self) -> None:
+        """Resize / position the selected clamp or fixture by its fields; parts locked to a fixture follow."""
+        row = self.table_items_list.currentRow()
+        items = self._table_items()
+        if not 0 <= row < len(items):
+            return
+        kind, item = items[row]
+        v = {key: float(spin.value()) for key, spin in self.table_item_fields.items()}
+        self._push_history("Edit clamp" if kind == "clamp" else "Edit fixture")
+        if kind == "clamp":
+            item.x_mm, item.y_mm, item.z_mm = v["x"], v["y"], v["z"]
+            item.length_mm, item.width_mm, item.height_mm = v["length"], v["width"], v["height"]
+        else:
+            self._set_fixture_box(item, (v["x"], v["y"], v["z"]), (v["length"], v["width"], v["height"]))
+        self._refresh_table_items()
+        self._refresh_scene(reset_camera=False)
+
+    def _fixture_box_scene(self, fixture) -> tuple:
+        px, py, pz = fixture.position_mm
+        dx, dy, dz = fixture.dimensions_mm
+        if getattr(fixture, "machine_absolute", False):
+            wco = self._wco()
+            px, py, pz = px - wco[0], py - wco[1], pz - wco[2]
+        return (px - dx / 2, py - dy / 2, pz), (px + dx / 2, py + dy / 2, pz + dz)
+
+    def _set_fixture_box(self, fixture, position, dimensions) -> None:
+        """Move / resize a fixture; locked parts on it move with its top."""
+        from basicam.transforms import translate_part
+
+        old_lo, old_hi = self._fixture_box_scene(fixture)
+        fixture.position_mm = tuple(float(c) for c in position)
+        fixture.dimensions_mm = tuple(float(c) for c in dimensions)
+        new_lo, new_hi = self._fixture_box_scene(fixture)
+        delta = ((new_lo[0] + new_hi[0] - old_lo[0] - old_hi[0]) / 2.0, (new_lo[1] + new_hi[1] - old_lo[1] - old_hi[1]) / 2.0,
+                 new_hi[2] - old_hi[2])
+        if max(abs(c) for c in delta) < 1e-12:
+            return
+        self._moving_with_fixture = True
+        try:
+            for part in list(self.parts):
+                support = self.part_supports.get(part.name)
+                if support and support.get("locked") and support.get("fixture") == fixture.fixture_id:
+                    self._apply_transform(part, translate_part(part, delta), "Move with fixture")
+        finally:
+            self._moving_with_fixture = False
+
+    def _duplicate_table_item(self) -> None:
+        import copy
+
+        row = self.table_items_list.currentRow()
+        items = self._table_items()
+        if not 0 <= row < len(items):
+            return
+        kind, item = items[row]
+        self._push_history("Duplicate")
+        twin = copy.deepcopy(item)
+        if kind == "clamp":
+            twin.name = f"Clamp {len(self.table_clamps) + 1}"
+            twin.x_mm += twin.width_mm + 5.0
+            self.table_clamps.append(twin)
+        else:
+            twin.fixture_id = f"FIX_{len(self.fixture_manager.fixtures) + 1:02d}"
+            twin.name = f"Fixture {len(self.fixture_manager.fixtures) + 1}"
+            px, py, pz = twin.position_mm
+            twin.position_mm = (px + twin.dimensions_mm[0] + 5.0, py, pz)
+            self.fixture_manager.add_fixture(twin)
+            self._refresh_fixtures_list()
+        self._refresh_table_items()
+        self._refresh_scene(reset_camera=False)
+
+    def _remove_table_item(self) -> None:
+        row = self.table_items_list.currentRow()
+        items = self._table_items()
+        if not 0 <= row < len(items):
+            return
+        kind, item = items[row]
+        self._push_history("Remove clamp" if kind == "clamp" else "Remove fixture")
+        if kind == "clamp":
+            self.table_clamps.remove(item)
+        else:
+            self.fixture_manager.remove_fixture(item.fixture_id)
+            for name, support in list(self.part_supports.items()):
+                if support.get("fixture") == item.fixture_id:
+                    del self.part_supports[name]
+            self._refresh_fixtures_list()
+        self._refresh_table_items()
+        self._refresh_scene(reset_camera=False)
+
+    def place_part_on_fixture(self, part, fixture, mode: str = "top", depth: float = 0.0, locked: bool = False) -> bool:
+        """The part (or stock) sits on the fixture's top face, or inset by ``depth`` (from the fixture's top to
+        the part's top); Lock keeps it with the fixture. The support is saved with the project."""
+        from basicam.machine_table import centre_over, rest_offset
+        from basicam.transforms import translate_part
+
+        if part is None or fixture is None or part.mesh is None or not part.mesh.n_points:
+            return False
+        lo, hi = self._fixture_box_scene(fixture)
+        b = part.mesh.bounds
+        dz = rest_offset(b[4], b[5], hi[2], mode, depth)
+        dx, dy = centre_over((b[0], b[2]), (b[1], b[3]), lo, hi)
+        self.part_supports[part.name] = {"fixture": fixture.fixture_id, "mode": mode, "depth": float(depth),
+                                         "locked": bool(locked)}
+        self._moving_with_fixture = True
+        try:
+            self._apply_transform(part, translate_part(part, (dx, dy, dz)), "Place on fixture")
+        finally:
+            self._moving_with_fixture = False
+        self._refresh_parts()
+        self._refresh_scene(reset_camera=False)
+        return True
+
+    def _place_selected_on_fixture(self) -> None:
+        part = next((p for p in self.parts if p.name == self.support_part_combo.currentText()), None)
+        fixture_id = self.support_fixture_combo.currentData()
+        fixture = next((f for f in self.fixture_manager.fixtures if f.fixture_id == fixture_id), None)
+        if part is None or fixture is None:
+            self.statusBar().showMessage("Choose a part and a fixture (place a fixture first).", 4000)
+            return
+        self.place_part_on_fixture(part, fixture, self.support_mode_combo.currentData() or "top",
+                                   float(self.support_depth.value()), self.support_lock.isChecked())
+
+    def rest_part_on_table(self, part) -> bool:
+        """The part / billet rests on the table top (no table: refused with the reason)."""
+        from basicam.transforms import translate_part
+
+        spec = self._table_spec()
+        if spec is None:
+            self.statusBar().showMessage("This machine has no table modelled (Machine settings > Table).", 5000)
+            return False
+        if part is None or part.mesh is None or not part.mesh.n_points:
+            return False
+        top = spec.top_z_mm - float(self._wco()[2])
+        self._apply_transform(part, translate_part(part, (0.0, 0.0, top - part.mesh.bounds[4])), "Rest on table")
+        self._refresh_scene(reset_camera=False)
+        return True
+
+    def _rest_selected_on_table(self) -> None:
+        part = next((p for p in self.parts if p.name == self.support_part_combo.currentText()), None)
+        self.rest_part_on_table(part)
+
+    def _draw_machine_table(self) -> None:
+        """The table (neutral, slots as recesses), the clamps (keep-out red) and fixtures (transparent yellow)."""
+        wco = self._wco()
+        spec = self._table_spec()
+        if spec is not None:
+            blocks = [pv.Box(bounds=(b[0] - wco[0], b[1] - wco[0], b[2] - wco[1], b[3] - wco[1], b[4] - wco[2], b[5] - wco[2]))
+                      for b in spec.solid_boxes()]
+            if blocks:
+                mesh = blocks[0]
+                for extra in blocks[1:]:
+                    mesh = mesh.merge(extra)
+                self.plotter.add_mesh(mesh, color=theme_color("machine_table"), opacity=0.85, name="machine-table",
+                                      pickable=False, render=False)
+        direction = spec.slot_direction if spec is not None else "X"
+        for index, clamp in enumerate(getattr(self, "table_clamps", [])):
+            x0, x1, y0, y1, z0, z1 = clamp.box(direction)
+            self.plotter.add_mesh(pv.Box(bounds=(x0 - wco[0], x1 - wco[0], y0 - wco[1], y1 - wco[1], z0 - wco[2], z1 - wco[2])),
+                                  color=theme_color("keepout"), opacity=0.9, name=f"table-clamp-{index}", pickable=False,
+                                  render=False)
+        for index, fixture in enumerate(getattr(getattr(self, "fixture_manager", None), "fixtures", []) or []):
+            if getattr(fixture, "keep_out", False) or not getattr(fixture, "enabled", True):
+                continue
+            lo, hi = self._fixture_box_scene(fixture)
+            self.plotter.add_mesh(pv.Box(bounds=(lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])), color=theme_color("fixture"),
+                                  opacity=0.35, name=f"fixture-body-{index}", pickable=False, render=False)
+
+    # --- v8 Block 8: patterns ------------------------------------------------------------------
+    def _pattern_by_id(self, pattern_id: str):
+        return next((p for p in getattr(self, "patterns", []) if p.pattern_id == pattern_id), None)
+
+    def _pattern_of_copy(self, copy_id: str):
+        """(pattern, position key) of a copy (a part name or a sketch feature id); None for anything else."""
+        for spec in getattr(self, "patterns", []):
+            for key, ids in spec.copies.items():
+                if copy_id in ids:
+                    return spec, key
+        return None
+
+    def _pattern_source_bounds(self, spec) -> tuple | None:
+        """XY bounds (xmin, xmax, ymin, ymax) of the pattern's source (work coordinates / sketch uv)."""
+        if spec.target == "part":
+            part = next((p for p in self.parts if p.name in spec.sources), None)
+            if part is None or part.mesh is None or not part.mesh.n_points:
+                return None
+            b = part.mesh.bounds
+            return (b[0], b[1], b[2], b[3])
+        feats = [self.sketch_workflow.get_feature(i) for i in spec.sources]
+        feats = [f for f in feats if f is not None]
+        if not feats:
+            return None
+        from basicam.sketch_solver import plane_for
+
+        plane = plane_for(feats)
+        uv = np.asarray([plane.world_to_uv(p) for f in feats for p in np.asarray(f.points, dtype=float)], dtype=float)
+        return (float(uv[:, 0].min()), float(uv[:, 0].max()), float(uv[:, 1].min()), float(uv[:, 1].max()))
+
+    def _pattern_source_point(self, spec) -> tuple[float, float]:
+        b = self._pattern_source_bounds(spec)
+        return ((b[0] + b[1]) / 2.0, (b[2] + b[3]) / 2.0) if b is not None else (0.0, 0.0)
+
+    def _pattern_polygon(self, spec):
+        """(centre, vertices) of the pattern's construction polygon, in the sketch's uv."""
+        from basicam.sketch_solver import plane_for
+
+        poly = self.sketch_workflow.get_feature(spec.polygon_id) if spec.polygon_id else None
+        if poly is None or poly.kind != "Polygon" or poly.control_points is None:
+            return None
+        plane = plane_for([poly])
+        pts = [tuple(map(float, plane.world_to_uv(p))) for p in np.asarray(poly.control_points, dtype=float)]
+        return pts[0], pts[1:]
+
+    def _pattern_placements(self, spec, include_skipped: bool = False):
+        from basicam.patterns import placements
+
+        return placements(spec, polygon=self._pattern_polygon(spec), source_point=self._pattern_source_point(spec),
+                          include_skipped=include_skipped)
+
+    @staticmethod
+    def _pattern_source_key(spec) -> str | None:
+        """The position the source itself stands on (no copy is made there)."""
+        return {"rect": "0,0", "circular": "0"}.get(spec.kind)
+
+    def _pattern_area(self, spec) -> tuple | None:
+        """Where copies must stay (XY): the blank / stock holding the source part, else the table."""
+        if spec.target != "part":
+            return None
+        source = next((p for p in self.parts if p.name in spec.sources), None)
+        billet = self._assigned_billet(source) if source is not None else None
+        for candidate in [billet, self.stock_part]:
+            if candidate is not None and candidate is not source and candidate.mesh is not None and candidate.mesh.n_points:
+                b = candidate.mesh.bounds
+                return (b[0], b[1], b[2], b[3])
+        spec_table = self._table_spec() if hasattr(self, "_table_spec") else None
+        if spec_table is not None:
+            (x0, y0, _z0), (x1, y1, _z1) = spec_table.bounds()
+            wco = self._wco()
+            return (x0 - wco[0], x1 - wco[0], y0 - wco[1], y1 - wco[1])
+        return None
+
+    def _pattern_obstacles(self) -> list[tuple]:
+        """XY boxes copies may not touch: clamps, keep-out fixtures, fixtures and keep-out zones (work coords)."""
+        wco = self._wco()
+        out = []
+        spec_table = self._table_spec() if hasattr(self, "_table_spec") else None
+        direction = spec_table.slot_direction if spec_table is not None else "X"
+        for clamp in getattr(self, "table_clamps", []):
+            x0, x1, y0, y1, _z0, _z1 = clamp.box(direction)
+            out.append((x0 - wco[0], x1 - wco[0], y0 - wco[1], y1 - wco[1]))
+        for fixture in getattr(getattr(self, "fixture_manager", None), "fixtures", []) or []:
+            if getattr(fixture, "keep_out", False):
+                lo, hi = self._fixture_box_scene(fixture)
+                out.append((lo[0], hi[0], lo[1], hi[1]))
+        machine = getattr(self, "current_machine", None)
+        for zone in getattr(machine, "keep_out_zones", []) or []:
+            out.append((zone.min_xyz[0] - wco[0], zone.max_xyz[0] - wco[0], zone.min_xyz[1] - wco[1], zone.max_xyz[1] - wco[1]))
+        return out
+
+    def _remove_pattern_copies(self, spec) -> None:
+        """Delete every copy the pattern made (parts, their sketches and operations, sketch features)."""
+        from basicam.sketch_solver import delete_entities
+
+        tag = spec.pattern_id
+        for setup in self.setups:
+            setup.operations = [op for op in setup.operations
+                                if not str((op.process_params or {}).get("pattern", "")).startswith(tag + ":")]
+        names = {i for ids in spec.copies.values() for i in ids}
+        feature_ids = [f.feature_id for f in self.sketch_workflow.features if f.feature_id in names]
+        if feature_ids:
+            delete_entities(self.sketch_workflow, feature_ids)
+        for sketch_id in [s for s, info in self.sketch_workflow.sketches.items() if info.get("pattern") == tag]:
+            del self.sketch_workflow.sketches[sketch_id]
+        self.parts = [p for p in self.parts if p.name not in names]
+        spec.copies = {}
+
+    def _copy_feature(self, feat, transform_uv, owner_sketch_id=None):
+        """A new sketch entity: ``feat`` with its points moved by ``transform_uv`` (uv -> uv)."""
+        import copy as _copy
+
+        from basicam.sketch_solver import plane_for
+
+        plane = plane_for([feat])
+        manager = self.sketch_workflow
+
+        def move(points):
+            if points is None:
+                return None
+            out = []
+            for p in np.asarray(points, dtype=float).reshape(-1, 3):
+                u, v = transform_uv(*plane.world_to_uv(p))
+                out.append(plane.uv_to_world(u, v))
+            return np.asarray(out, dtype=float)
+
+        twin = _copy.deepcopy(feat)
+        number = manager._next_number()
+        manager._counter = number
+        twin.feature_id = f"sk_{number:03d}"
+        twin.name = f"{feat.name} copy"
+        twin.points = move(feat.points)
+        twin.projected_points = move(feat.projected_points) if feat.projected_points is not None else None
+        twin.control_points = move(feat.control_points) if getattr(feat, "control_points", None) is not None else None
+        twin.dimensions = []  # the pattern sets where it is; its size follows the source by relation
+        twin.assigned_operation_name = None
+        if owner_sketch_id is not None:
+            twin.owner_sketch_id = owner_sketch_id
+        manager.features.append(twin)
+        return twin
+
+    def apply_pattern(self, spec) -> int:
+        """(Re)make the pattern's copies from its spec; skipped positions stay empty. Returns the copies made."""
+        from basicam.patterns import apply_placement, placement_matrix
+        from basicam.transforms import apply_to_points, transform_part
+
+        self._remove_pattern_copies(spec)
+        if spec not in self.patterns:
+            self.patterns.append(spec)
+        source_key = self._pattern_source_key(spec)
+        made = 0
+        for placement in self._pattern_placements(spec):
+            if placement.key == source_key:
+                continue
+            ids: list[str] = []
+            if spec.target == "part":
+                source = next((p for p in self.parts if p.name in spec.sources), None)
+                if source is None:
+                    break
+                matrix = placement_matrix(placement)
+                moved = transform_part(source, matrix)
+                twin = copy.copy(source)
+                twin.name = f"{source.name} [{placement.key}]"
+                twin.mesh, twin.edge_mesh = moved.mesh, moved.edge_mesh
+                twin.brep_shape, twin.solid_shape = moved.brep_shape, moved.solid_shape
+                self.parts.append(twin)
+                ids.append(twin.name)
+                source_index = self.parts.index(source)
+                new_index = len(self.parts) - 1
+                # its sketches (and their entities) and the operations on them follow the copy
+                renamed: dict[str, str] = {}
+                for sid, info in list(self.sketch_workflow.sketches.items()):
+                    if info.get("part_index") != source_index or info.get("pattern"):
+                        continue
+                    new_sid = f"{sid}_{spec.pattern_id}_{placement.key}".replace(",", "_")
+                    self.sketch_workflow.sketches[new_sid] = dict(info, part_index=new_index, pattern=spec.pattern_id,
+                                                                  name=f"{info.get('name', sid)} [{placement.key}]")
+                    source_features = [f for f in self.sketch_workflow.features if f.owner_sketch_id == sid]
+                    twin_by_source = {}
+                    for feat in source_features:
+                        twin_feat = self._copy_feature(feat, lambda u, v: (u, v), new_sid)
+                        twin_feat.points = apply_to_points(matrix, feat.points)
+                        if feat.control_points is not None:
+                            twin_feat.control_points = apply_to_points(matrix, feat.control_points)
+                        ids.append(twin_feat.feature_id)
+                        renamed[feat.feature_id] = twin_feat.feature_id
+                        renamed[feat.name] = twin_feat.name
+                        twin_by_source[feat.feature_id] = twin_feat
+                    for feat in source_features:
+                        if feat.kind == "Polygon" and getattr(feat, "regular", True):
+                            twin = twin_by_source.get(feat.feature_id)
+                            if twin is not None:
+                                twin.regular = True
+                                twin.guide_id = renamed.get(getattr(feat, "guide_id", ""), "")
+                for setup in self.setups:
+                    extra = []
+                    for op in setup.operations:
+                        if (op.process_params or {}).get("pattern"):
+                            continue
+                        target = op.target
+                        if target.startswith(f"{source.name} ·"):
+                            target = twin.name + target[len(source.name):]
+                        elif target in renamed:
+                            target = renamed[target]
+                        else:
+                            continue
+                        clone = copy.deepcopy(op)
+                        clone.target = target
+                        clone.name = f"{op.name} [{placement.key}]"
+                        clone.process_params = dict(clone.process_params or {}, pattern=f"{spec.pattern_id}:{placement.key}")
+                        extra.append(clone)
+                    setup.operations.extend(extra)
+            else:
+                from basicam.patterns import trimmed_inner_radius
+
+                for fid in spec.sources:
+                    feat = self.sketch_workflow.get_feature(fid)
+                    if feat is None:
+                        continue
+
+                    def move(u, v, p=placement):
+                        return apply_placement(p, u, v)
+
+                    twin = self._copy_feature(feat, move)
+                    if feat.kind == "Slot" and twin.control_points is not None:
+                        self._pattern_slot_options(spec, twin, placement, trimmed_inner_radius)
+                    if feat.kind in ("Circle", "Curve"):
+                        self.sketch_workflow.relations.append(Relation("equal_radius", [(feat.feature_id, None), (twin.feature_id, None)]))
+                    ids.append(twin.feature_id)
+            spec.copies[placement.key] = ids
+            made += 1
+        self._refresh_parts()
+        self._refresh_operation_stack()
+        self._refresh_sketch_tree()
+        self._refresh_scene(reset_camera=False)
+        return made
+
+    def _pattern_slot_options(self, spec, slot, placement, trimmed_inner_radius) -> None:
+        """Slots: turn each copy by the slot angle about its own centre; radiating copies trimmed where they
+        would meet (the inner end moved out), or left to continue."""
+        from basicam.patterns import placements as _placements
+        from basicam.sketch_solver import plane_for
+        from basicam.sketch_workflow import slot_is_square
+
+        plane = plane_for([slot])
+        c1, c2, a1s = (np.asarray(plane.world_to_uv(p), dtype=float) for p in np.asarray(slot.control_points, dtype=float)[:3])
+        width = 2.0 * float(np.linalg.norm(a1s - c1))
+        mid = (c1 + c2) / 2.0
+        if abs(spec.slot_angle_deg) > 1e-9:
+            a = math.radians(spec.slot_angle_deg)
+            rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+            c1, c2, a1s = (mid + rot @ (p - mid) for p in (c1, c2, a1s))
+        if spec.trim and spec.kind in ("circular", "polygon"):
+            centre = np.asarray(placement.pivot, dtype=float)
+            others = _placements(spec, polygon=self._pattern_polygon(spec), source_point=self._pattern_source_point(spec))
+            step = 360.0 / max(len(others), 1) if spec.kind == "polygon" else (
+                spec.total_angle_deg / max(int(spec.count), 1))
+            r_min = trimmed_inner_radius(width, step) + width / 2.0
+            inner, outer = (c1, c2) if np.linalg.norm(c1 - centre) <= np.linalg.norm(c2 - centre) else (c2, c1)
+            if np.linalg.norm(inner - centre) < r_min < np.linalg.norm(outer - centre):
+                direction = (outer - centre) / (float(np.linalg.norm(outer - centre)) or 1.0)
+                new_inner = centre + direction * r_min
+                shift = new_inner - inner
+                if inner is c1:
+                    a1s = a1s + shift
+                    c1 = new_inner
+                else:
+                    c2 = new_inner
+        from basicam.sketch_workflow import sample_slot
+
+        control, outline = sample_slot(np.asarray(plane.uv_to_world(*c1)), np.asarray(plane.uv_to_world(*c2)), width, plane,
+                                       "square" if slot_is_square(slot) else "round", float(getattr(slot, "corner_radius", 0.0)))
+        slot.control_points, slot.points = control, outline
+
+    def _ask_pattern_delete(self, count: int) -> str:
+        """Delete on pattern copies: "break", "off" or "" (cancel)."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Delete pattern copies")
+        box.setText(f"{count} selected cop{'y is' if count == 1 else 'ies are'} part of a pattern.")
+        box.setInformativeText("Break the pattern: the copies become independent and the selected ones are deleted.\n"
+                               "Turn off selected: the pattern stays; those positions become empty space.")
+        brk = box.addButton("Break the pattern", QMessageBox.ButtonRole.DestructiveRole)
+        off = box.addButton("Turn off selected", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return "break" if box.clickedButton() is brk else "off" if box.clickedButton() is off else ""
+
+    def delete_pattern_copies(self, copy_ids: list[str]) -> bool:
+        """Delete pressed on copies of a pattern: Break, or Turn off selected (True when handled)."""
+        found = [hit for hit in (self._pattern_of_copy(i) for i in copy_ids) if hit is not None]
+        if not found:
+            return False
+        spec = found[0][0]
+        keys = {key for s, key in found if s is spec}
+        choice = self._ask_pattern_delete(len(keys))
+        if choice == "break":
+            self._push_history("Break pattern")
+            self.patterns = [p for p in self.patterns if p is not spec]
+            doomed = {i for key in keys for i in spec.copies.get(key, [])}
+            for setup in self.setups:  # the remaining copies' operations become ordinary operations
+                for op in setup.operations:
+                    if str((op.process_params or {}).get("pattern", "")).startswith(spec.pattern_id + ":"):
+                        key = op.process_params["pattern"].split(":", 1)[1]
+                        if key in keys:
+                            op.process_params["pattern_doomed"] = True
+                        op.process_params.pop("pattern", None)
+                setup.operations = [op for op in setup.operations if not (op.process_params or {}).pop("pattern_doomed", False)]
+            from basicam.sketch_solver import delete_entities
+
+            features = [f.feature_id for f in self.sketch_workflow.features if f.feature_id in doomed]
+            if features:
+                delete_entities(self.sketch_workflow, features)
+            self.parts = [p for p in self.parts if p.name not in doomed]
+            for sid, info in self.sketch_workflow.sketches.items():
+                if info.get("pattern") == spec.pattern_id:
+                    info.pop("pattern", None)
+            self._refresh_parts()
+            self._refresh_operation_stack()
+            self._refresh_sketch_tree()
+            self._refresh_scene(reset_camera=False)
+            self.statusBar().showMessage("Pattern broken: the copies are independent now.", 4000)
+            return True
+        if choice == "off":
+            self.open_pattern_positions(spec, keys)
+            return True
+        return True  # cancelled: nothing deleted
+
+    # the positions view: a bounding box and a node per position (hollow = switched off)
+    def open_pattern_positions(self, spec, chosen=()) -> None:
+        self._pattern_focus = {"spec": spec, "chosen": set(chosen)}
+        self._draw_pattern_focus()
+        bar = getattr(self, "_pattern_focus_bar", None)
+        if bar is None:
+            bar = QFrame(self.plotter.interactor)
+            bar.setObjectName("patternFocusBar")
+            bar.setAutoFillBackground(True)
+            row = QHBoxLayout(bar)
+            label = QLabel("Click positions (or drag a box) to switch them off / on, then Confirm.")
+            row.addWidget(label)
+            confirm = QPushButton("Confirm")
+            confirm.clicked.connect(self.confirm_pattern_positions)
+            cancel = QPushButton("Cancel")
+            cancel.clicked.connect(self.close_pattern_positions)
+            row.addWidget(confirm)
+            row.addWidget(cancel)
+            self._pattern_focus_bar = bar
+        bar.adjustSize()
+        bar.move(12, 12)
+        bar.show()
+
+    def close_pattern_positions(self) -> None:
+        self._pattern_focus = None
+        for name in ("pattern-focus-box", "pattern-focus-on", "pattern-focus-off", "pattern-focus-chosen"):
+            self.plotter.remove_actor(name, render=False)
+        bar = getattr(self, "_pattern_focus_bar", None)
+        if bar is not None:
+            bar.hide()
+        self._refresh_scene(reset_camera=False)
+
+    def _pattern_node_points(self, spec) -> dict:
+        """Position key -> world point of its node (the source's centre moved there)."""
+        from basicam.patterns import apply_placement
+
+        sx, sy = self._pattern_source_point(spec)
+        z = 0.0
+        plane = None
+        if spec.target == "part":
+            part = next((p for p in self.parts if p.name in spec.sources), None)
+            z = float(part.mesh.bounds[5]) if part is not None and part.mesh is not None and part.mesh.n_points else 0.0
+        else:
+            from basicam.sketch_solver import plane_for
+
+            feats = [f for f in (self.sketch_workflow.get_feature(i) for i in spec.sources) if f is not None]
+            plane = plane_for(feats) if feats else None
+        out = {}
+        for p in self._pattern_placements(spec, include_skipped=True):
+            u, v = apply_placement(p, sx, sy)
+            out[p.key] = np.asarray(plane.uv_to_world(u, v) if plane is not None else (u, v, z), dtype=float)
+        return out
+
+    def _draw_pattern_focus(self) -> None:
+        focus = getattr(self, "_pattern_focus", None)
+        if not focus:
+            return
+        spec = focus["spec"]
+        nodes = self._pattern_node_points(spec)
+        if not nodes:
+            return
+        pts = np.vstack(list(nodes.values()))
+        lo, hi = pts.min(axis=0) - 2.0, pts.max(axis=0) + 2.0
+        self.plotter.add_mesh(pv.Box(bounds=(lo[0], hi[0], lo[1], hi[1], lo[2] - 0.5, hi[2] + 0.5)), color=theme_color("highlight"),
+                              opacity=0.12, name="pattern-focus-box", pickable=False, render=False)
+        groups = {"on": [], "off": [], "chosen": []}
+        for key, point in nodes.items():
+            groups["chosen" if key in focus["chosen"] else ("off" if key in spec.skipped else "on")].append(point)
+        style = {"on": ("highlight", True), "off": ("muted", False), "chosen": ("selection", True)}
+        for name, points in groups.items():
+            actor = f"pattern-focus-{name}"
+            if not points:
+                self.plotter.remove_actor(actor, render=False)
+                continue
+            colour, solid = style[name]
+            if solid:
+                self.plotter.add_points(np.vstack(points), color=theme_color(colour), point_size=14,
+                                        render_points_as_spheres=True, name=actor, pickable=False, render=False)
+            else:  # switched off: hollow rings
+                rings = pv.PolyData(np.vstack(points)).glyph(geom=pv.Disc(inner=0.6, outer=1.0, c_res=24),
+                                                             scale=False, orient=False)
+                self.plotter.add_mesh(rings, color=theme_color(colour), name=actor, pickable=False, render=False)
+        self.plotter.render()
+
+    def pattern_focus_choose(self, keys, add: bool = True) -> None:
+        """Clicking / box-selecting nodes: they are chosen (or un-chosen) for switching."""
+        focus = getattr(self, "_pattern_focus", None)
+        if not focus:
+            return
+        for key in keys:
+            if add and key not in focus["chosen"]:
+                focus["chosen"].add(key)
+            elif not add:
+                focus["chosen"].discard(key)
+        self._draw_pattern_focus()
+
+    def _pattern_focus_keys_in_rect(self, a: QPoint, b: QPoint) -> list[str]:
+        focus = getattr(self, "_pattern_focus", None)
+        if not focus:
+            return []
+        scale = self.plotter.interactor.devicePixelRatioF()
+        height = self.plotter.render_window.GetSize()[1]
+        x0, x1 = sorted((a.x() * scale, b.x() * scale))
+        y0, y1 = sorted((height - a.y() * scale, height - b.y() * scale))
+        out = []
+        for key, point in self._pattern_node_points(focus["spec"]).items():
+            dx, dy, _ = self._project_world_point(point)
+            if x0 - 6 <= dx <= x1 + 6 and y0 - 6 <= dy <= y1 + 6:
+                out.append(key)
+        return out
+
+    def confirm_pattern_positions(self) -> list[str]:
+        """Switch the chosen positions: on -> off (empty space), off -> on unless something now sits there.
+        Returns the keys that were refused."""
+        from basicam.patterns import apply_placement
+
+        focus = getattr(self, "_pattern_focus", None)
+        if not focus:
+            return []
+        spec = focus["spec"]
+        refused = []
+        reasons = []
+        skipped = set(spec.skipped)
+        source_key = self._pattern_source_key(spec)
+        for key in sorted(focus["chosen"]):
+            if key == source_key:
+                refused.append(key)
+                reasons.append("The pattern's source position cannot be switched off; move or delete the source.")
+                continue
+            if key not in skipped:
+                skipped.add(key)
+                continue
+            # back on: refused if anything is placed there now
+            blocker = self._pattern_position_blocker(spec, key, apply_placement)
+            if blocker:
+                refused.append(key)
+                reasons.append(f"Position {key} stays off: {blocker} is there now.")
+                continue
+            skipped.discard(key)
+        self._push_history("Pattern positions")
+        spec.skipped = sorted(skipped)
+        self.apply_pattern(spec)
+        self.close_pattern_positions()
+        if reasons:  # after the refresh, so it stays on screen
+            self.terminal_core.log("warning", " ".join(reasons)) if hasattr(self, "terminal_core") else None
+            self.statusBar().showMessage(" ".join(reasons), 8000)
+        return refused
+
+    def _pattern_position_blocker(self, spec, key: str, apply_placement) -> str:
+        """The name of something placed where the position ``key`` would put a copy ("" when it is free)."""
+        placement = next((p for p in self._pattern_placements(spec, include_skipped=True) if p.key == key), None)
+        bounds = self._pattern_source_bounds(spec)
+        if placement is None or bounds is None:
+            return ""
+        corners = [apply_placement(placement, x, y) for x in bounds[:2] for y in bounds[2:]]
+        xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+        box = (min(xs), max(xs), min(ys), max(ys))
+        mine = {i for ids in spec.copies.values() for i in ids} | set(spec.sources)
+        if spec.target == "part":
+            for part in self.parts:
+                if part.name in mine or part.role is PartRole.STOCK or part.mesh is None or not part.mesh.n_points:
+                    continue
+                b = part.mesh.bounds
+                if box[0] < b[1] - 1e-6 and b[0] < box[1] - 1e-6 and box[2] < b[3] - 1e-6 and b[2] < box[3] - 1e-6:
+                    return part.name
+            return ""
+        from basicam.sketch_solver import plane_for
+
+        for feat in self.sketch_workflow.features:
+            if feat.feature_id in mine or feat.construction or len(feat.points) == 0:
+                continue
+            plane = plane_for([feat])
+            uv = np.asarray([plane.world_to_uv(p) for p in np.asarray(feat.points, dtype=float)], dtype=float)
+            if box[0] < uv[:, 0].max() and uv[:, 0].min() < box[1] and box[2] < uv[:, 1].max() and uv[:, 1].min() < box[3]:
+                return feat.name
+        return ""
+
+    # the Batch pattern panel ------------------------------------------------------------------
+    def _build_pattern_box(self) -> QWidget:
+        box = QGroupBox("Batch pattern")
+        layout = QVBoxLayout(box)
+        top = QFormLayout()
+        self.pattern_kind = QComboBox()
+        self.pattern_kind.addItem("Rectangular", "rect")
+        self.pattern_kind.addItem("Circular", "circular")
+        self.pattern_kind.addItem("Polygon", "polygon")
+        self.pattern_kind.currentIndexChanged.connect(self._pattern_kind_changed)
+        top.addRow("Pattern", self.pattern_kind)
+        self.pattern_target = QComboBox()
+        self.pattern_target.addItem("The selected part", "part")
+        self.pattern_target.addItem("The selected sketch entities", "feature")
+        top.addRow("Copies of", self.pattern_target)
+        layout.addLayout(top)
+        self.pattern_rect_box = QWidget()
+        rect = QFormLayout(self.pattern_rect_box)
+        rect.setContentsMargins(0, 0, 0, 0)
+        self.pattern_spacing = [self._double_spin(20.0, 0.0, 10000.0, 3) for _ in range(2)]
+        self.pattern_counts = []
+        for _ in range(2):
+            spin = QSpinBox()
+            spin.setRange(1, 10000)
+            spin.valueChanged.connect(self._update_pattern_total)
+            self.pattern_counts.append(spin)
+        self.pattern_last = []
+        for _ in range(2):
+            spin = QSpinBox()
+            spin.setRange(0, 10000)
+            spin.valueChanged.connect(self._update_pattern_total)
+            self.pattern_last.append(spin)
+        rect.addRow("Spacing X", self.pattern_spacing[0])
+        rect.addRow("Spacing Y", self.pattern_spacing[1])
+        rect.addRow("Copies in X", self.pattern_counts[0])
+        rect.addRow("Copies in Y", self.pattern_counts[1])
+        rect.addRow("Last row count", self.pattern_last[0])
+        rect.addRow("Last column count", self.pattern_last[1])
+        self.pattern_last[0].setToolTip("An extra, shorter row after the full rows (0 = none), for an exact total.")
+        self.pattern_last[1].setToolTip("An extra, shorter column after the full columns (0 = none).")
+        mouse = QPushButton("Set spacing and fill with the mouse")
+        mouse.clicked.connect(self.start_pattern_mouse)
+        fit = QPushButton("Fit to blank")
+        fit.clicked.connect(self.fit_pattern_to_blank)
+        rect.addRow(mouse)
+        rect.addRow(fit)
+        layout.addWidget(self.pattern_rect_box)
+        self.pattern_round_box = QWidget()
+        rnd = QFormLayout(self.pattern_round_box)
+        rnd.setContentsMargins(0, 0, 0, 0)
+        self.pattern_centre = [self._double_spin(0.0, -10000.0, 10000.0, 3) for _ in range(2)]
+        rnd.addRow("Centre X", self.pattern_centre[0])
+        rnd.addRow("Centre Y", self.pattern_centre[1])
+        self.pattern_count = QSpinBox()
+        self.pattern_count.setRange(1, 1000)
+        self.pattern_count.setValue(6)
+        self.pattern_count.valueChanged.connect(self._update_pattern_total)
+        rnd.addRow("Copies", self.pattern_count)
+        self.pattern_angle = self._double_spin(360.0, -360.0, 360.0, 2)
+        rnd.addRow("Total angle", self.pattern_angle)
+        self.pattern_polygon = QComboBox()
+        rnd.addRow("Construction polygon", self.pattern_polygon)
+        self.pattern_vertices = QListWidget()
+        self.pattern_vertices.setMaximumHeight(90)
+        rnd.addRow("Vertices", self.pattern_vertices)
+        self.pattern_centre_on = QCheckBox("A copy at the centre")
+        rnd.addRow("", self.pattern_centre_on)
+        self.pattern_rotate = QCheckBox("Turn the copies")
+        self.pattern_rotate.setChecked(True)
+        rnd.addRow("", self.pattern_rotate)
+        self.pattern_slot_angle = self._double_spin(0.0, -180.0, 180.0, 2)
+        self.pattern_slot_angle.setToolTip("Slots: turn each copy about its own centre so they no longer all point at the centre.")
+        rnd.addRow("Slot angle", self.pattern_slot_angle)
+        self.pattern_trim = QCheckBox("Trim slots where they meet")
+        self.pattern_trim.setToolTip("Radiating slots are cut short where they would meet; off: they continue past each other.")
+        rnd.addRow("", self.pattern_trim)
+        self.pattern_polygon.currentIndexChanged.connect(self._fill_pattern_vertices)
+        layout.addWidget(self.pattern_round_box)
+        self.pattern_total = QLabel("Total: 1")
+        layout.addWidget(self.pattern_total)
+        buttons = QHBoxLayout()
+        apply = QPushButton("Apply")
+        apply.setObjectName("primaryButton")
+        apply.clicked.connect(self.apply_pattern_from_panel)
+        positions = QPushButton("Switch positions on / off")
+        positions.clicked.connect(lambda: self.open_pattern_positions(self._editing_pattern) if self._editing_pattern else None)
+        buttons.addWidget(apply)
+        buttons.addWidget(positions)
+        layout.addLayout(buttons)
+        self.pattern_list = QComboBox()
+        self.pattern_list.currentIndexChanged.connect(self._load_pattern_into_panel)
+        layout.addWidget(QLabel("Edit a pattern"))
+        layout.addWidget(self.pattern_list)
+        self._editing_pattern = None
+        self._pattern_kind_changed()
+        return box
+
+    def _pattern_kind_changed(self, *_args) -> None:
+        kind = self.pattern_kind.currentData()
+        self.pattern_rect_box.setVisible(kind == "rect")
+        self.pattern_round_box.setVisible(kind != "rect")
+        for widget in (self.pattern_centre[0], self.pattern_centre[1], self.pattern_count, self.pattern_angle):
+            widget.setEnabled(kind == "circular")
+        for widget in (self.pattern_polygon, self.pattern_vertices, self.pattern_centre_on):
+            widget.setEnabled(kind == "polygon")
+        if kind == "polygon":
+            self.pattern_polygon.blockSignals(True)
+            self.pattern_polygon.clear()
+            for feat in self.sketch_workflow.features:
+                if feat.kind == "Polygon" and feat.construction:
+                    self.pattern_polygon.addItem(feat.name, feat.feature_id)
+            self.pattern_polygon.blockSignals(False)
+            self._fill_pattern_vertices()
+        self._update_pattern_total()
+
+    def _fill_pattern_vertices(self, *_args) -> None:
+        self.pattern_vertices.clear()
+        poly = self.sketch_workflow.get_feature(self.pattern_polygon.currentData() or "")
+        count = len(poly.control_points) - 1 if poly is not None and poly.control_points is not None else 0
+        for i in range(count):
+            item = QListWidgetItem(f"Vertex {i + 1}")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.pattern_vertices.addItem(item)
+
+    def _pattern_spec_from_panel(self):
+        from basicam.patterns import PatternSpec
+
+        kind = self.pattern_kind.currentData() or "rect"
+        target = self.pattern_target.currentData() or "part"
+        if target == "part":
+            row = self.parts_list.currentRow()
+            sources = [self.parts[row].name] if 0 <= row < len(self.parts) else []
+        else:
+            sources = self._selected_sketch_feature_ids() or ([self.active_sketch_id] if self.active_sketch_id else [])
+        spec = self._editing_pattern if self._editing_pattern is not None else PatternSpec()
+        spec.kind, spec.target = kind, target
+        if not (self._editing_pattern is not None and spec.sources):
+            spec.sources = sources
+        spec.spacing_x, spec.spacing_y = (float(s.value()) for s in self.pattern_spacing)
+        spec.count_x, spec.count_y = (int(s.value()) for s in self.pattern_counts)
+        spec.last_row_count = min(int(self.pattern_last[0].value()), spec.count_x)
+        spec.last_col_count = min(int(self.pattern_last[1].value()), spec.count_y)
+        spec.centre = (float(self.pattern_centre[0].value()), float(self.pattern_centre[1].value()))
+        spec.count = int(self.pattern_count.value())
+        spec.total_angle_deg = float(self.pattern_angle.value())
+        spec.rotate_copies = self.pattern_rotate.isChecked()
+        spec.polygon_id = self.pattern_polygon.currentData() or ""
+        spec.vertex_on = [self.pattern_vertices.item(i).checkState() == Qt.CheckState.Checked
+                          for i in range(self.pattern_vertices.count())]
+        spec.centre_on = self.pattern_centre_on.isChecked()
+        spec.slot_angle_deg = float(self.pattern_slot_angle.value())
+        spec.trim = self.pattern_trim.isChecked()
+        return spec
+
+    def _update_pattern_total(self, *_args) -> None:
+        if not hasattr(self, "pattern_total"):
+            return
+        from basicam.patterns import PatternSpec, total
+
+        kind = self.pattern_kind.currentData() or "rect"
+        probe = PatternSpec(kind=kind, count_x=int(self.pattern_counts[0].value()), count_y=int(self.pattern_counts[1].value()),
+                            last_row_count=min(int(self.pattern_last[0].value()), int(self.pattern_counts[0].value())),
+                            last_col_count=min(int(self.pattern_last[1].value()), int(self.pattern_counts[1].value())),
+                            count=int(self.pattern_count.value()),
+                            skipped=list(self._editing_pattern.skipped) if self._editing_pattern is not None else [])
+        if kind == "polygon":
+            on = sum(1 for i in range(self.pattern_vertices.count())
+                     if self.pattern_vertices.item(i).checkState() == Qt.CheckState.Checked)
+            self.pattern_total.setText(f"Total: {on + (1 if self.pattern_centre_on.isChecked() else 0)}")
+            return
+        self.pattern_total.setText(f"Total: {total(probe)}")
+
+    def _cap_pattern_counts(self, spec) -> str:
+        """Typed counts beyond the blank / table are clamped to the computed maximum (with the reason)."""
+        from basicam.patterns import clamp_count, max_rect_counts
+
+        if spec.kind != "rect":
+            return ""
+        source = self._pattern_source_bounds(spec)
+        area = self._pattern_area(spec)
+        if source is None or area is None:
+            return ""
+        max_x, max_y = max_rect_counts(source, (spec.spacing_x, spec.spacing_y), area)
+        notes = []
+        spec.count_x, note_x = clamp_count(spec.count_x, max_x, "count in X")
+        spec.count_y, note_y = clamp_count(spec.count_y, max_y, "count in Y")
+        notes += [n for n in (note_x, note_y) if n]
+        if spec.last_row_count and max_y is not None and spec.count_y + 1 > max_y:
+            spec.last_row_count = 0
+            notes.append("No room for a last row inside the blank.")
+        if spec.last_col_count and max_x is not None and spec.count_x + 1 > max_x:
+            spec.last_col_count = 0
+            notes.append("No room for a last column inside the blank.")
+        return " ".join(notes)
+
+    def apply_pattern_from_panel(self):
+        spec = self._pattern_spec_from_panel()
+        if not spec.sources:
+            self.statusBar().showMessage("Select the part (Parts list) or the sketch entities to pattern first.", 5000)
+            return None
+        if spec.kind == "polygon" and self._pattern_polygon(spec) is None:
+            self._offer_construction_polygon(spec)
+            if self._pattern_polygon(spec) is None:
+                return None
+        note = self._cap_pattern_counts(spec)
+        self._push_history("Pattern")
+        made = self.apply_pattern(spec)
+        self._editing_pattern = spec
+        self._refresh_pattern_list()
+        self.statusBar().showMessage(f"Pattern: {made + 1} in all. {note}".strip(), 6000)
+        return spec
+
+    def _offer_construction_polygon(self, spec) -> None:
+        """No construction polygon yet: ask for one (centre at the source, a vertex, the number of sides)."""
+        sides, ok = QInputDialog.getInt(self, "Construction polygon",
+                                        "There is no construction polygon to pattern around. Make one around the "
+                                        "selection with this many sides?", 6, 3, 64)
+        if not ok:
+            return
+        self.make_construction_polygon(spec, sides)
+
+    def make_construction_polygon(self, spec, sides: int, radius: float | None = None):
+        from basicam.sketch_solver import plane_for
+
+        feats = [f for f in (self.sketch_workflow.get_feature(i) for i in spec.sources) if f is not None]
+        if not feats:
+            return None
+        plane = plane_for(feats)
+        cx, cy = self._pattern_source_point(spec)
+        b = self._pattern_source_bounds(spec)
+        r = float(radius) if radius else max(b[1] - b[0], b[3] - b[2], 1.0) * 2.0
+        centre = np.asarray(plane.uv_to_world(cx - r, cy), dtype=float)
+        vertex = np.asarray(plane.uv_to_world(cx, cy), dtype=float)
+        control, outline = sample_polygon(centre, vertex, int(sides), plane)
+        self._push_history("Add construction polygon")
+        poly = self.sketch_workflow.create_feature("Polygon", plane.name, outline, construction=True, variant=f"{int(sides)} sides",
+                                                   control_points=control)
+        spec.polygon_id = poly.feature_id
+        if len(spec.vertex_on) != int(sides):
+            spec.vertex_on = [True] * int(sides)
+        return poly
+
+    def fit_pattern_to_blank(self) -> None:
+        """The most whole copies the blank holds at the current spacing (no clamp or keep-out touched)."""
+        from basicam.patterns import fill_rect
+
+        spec = self._pattern_spec_from_panel()
+        source = self._pattern_source_bounds(spec)
+        area = self._pattern_area(spec)
+        if source is None or area is None:
+            self.statusBar().showMessage("No blank or table to fit to: set the stock or the machine table first.", 5000)
+            return
+        fill_rect(spec, source, (area[1], area[3]), area, self._pattern_obstacles())
+        for spin, value in zip(self.pattern_counts, (spec.count_x, spec.count_y)):
+            spin.setValue(int(value))
+
+    def _refresh_pattern_list(self) -> None:
+        if not hasattr(self, "pattern_list"):
+            return
+        self.pattern_list.blockSignals(True)
+        self.pattern_list.clear()
+        self.pattern_list.addItem("(new pattern)", "")
+        for spec in self.patterns:
+            label = {"rect": "Rectangular", "circular": "Circular", "polygon": "Polygon"}.get(spec.kind, spec.kind)
+            self.pattern_list.addItem(f"{label} of {', '.join(spec.sources)}", spec.pattern_id)
+        index = self.pattern_list.findData(self._editing_pattern.pattern_id) if self._editing_pattern is not None else 0
+        self.pattern_list.setCurrentIndex(max(index, 0))
+        self.pattern_list.blockSignals(False)
+
+    def _load_pattern_into_panel(self, *_args) -> None:
+        spec = self._pattern_by_id(self.pattern_list.currentData() or "")
+        self._editing_pattern = spec
+        if spec is None:
+            return
+        self.pattern_kind.setCurrentIndex(max(0, self.pattern_kind.findData(spec.kind)))
+        self.pattern_target.setCurrentIndex(max(0, self.pattern_target.findData(spec.target)))
+        for spin, value in zip(self.pattern_spacing, (spec.spacing_x, spec.spacing_y)):
+            spin.setValue(float(value))
+        for spin, value in zip(self.pattern_counts, (spec.count_x, spec.count_y)):
+            spin.setValue(int(value))
+        for spin, value in zip(self.pattern_last, (spec.last_row_count, spec.last_col_count)):
+            spin.setValue(int(value))
+        for spin, value in zip(self.pattern_centre, spec.centre):
+            spin.setValue(float(value))
+        self.pattern_count.setValue(int(spec.count))
+        self.pattern_angle.setValue(float(spec.total_angle_deg))
+        self.pattern_rotate.setChecked(bool(spec.rotate_copies))
+        self.pattern_centre_on.setChecked(bool(spec.centre_on))
+        self.pattern_slot_angle.setValue(float(spec.slot_angle_deg))
+        self.pattern_trim.setChecked(bool(spec.trim))
+        self._update_pattern_total()
+
+    # the mouse sets the spacing, then fills the area ---------------------------------------------
+    def start_pattern_mouse(self) -> None:
+        spec = self._pattern_spec_from_panel()
+        source = self._pattern_source_bounds(spec)
+        if spec.target != "part" or source is None:
+            self.statusBar().showMessage("Select the part to pattern first (Parts list).", 4000)
+            return
+        part = next((p for p in self.parts if p.name in spec.sources), None)
+        self._pattern_mouse = {"stage": "spacing", "spec": spec, "source": source, "z": float(part.mesh.bounds[4])}
+        self.statusBar().showMessage("Move the mouse to set the spacing (one copy in X and one in Y), click to fix it; "
+                                     "then move to fill and click to apply. Esc cancels.", 8000)
+
+    def pattern_mouse_move(self, world) -> None:
+        from basicam.patterns import PatternSpec, fill_rect
+
+        state = getattr(self, "_pattern_mouse", None)
+        if not state:
+            return
+        spec, (x0, x1, y0, y1) = state["spec"], state["source"]
+        wx, wy = float(world[0]), float(world[1])
+        if state["stage"] == "spacing":
+            spec.spacing_x = max(abs(wx - x0), x1 - x0)
+            spec.spacing_y = max(abs(wy - y0), y1 - y0)
+            for spin, value in zip(self.pattern_spacing, (spec.spacing_x, spec.spacing_y)):
+                spin.setValue(float(value))
+            ghost = PatternSpec(count_x=2, count_y=2, spacing_x=spec.spacing_x, spacing_y=spec.spacing_y, skipped=["1,1"])
+        else:
+            spec.skipped = []
+            fill_rect(spec, state["source"], (wx, wy), self._pattern_area(spec), self._pattern_obstacles())
+            for spin, value in zip(self.pattern_counts, (spec.count_x, spec.count_y)):
+                spin.setValue(int(value))
+            ghost = spec
+        self._draw_pattern_ghosts(ghost, state)
+
+    def pattern_mouse_click(self, world):
+        state = getattr(self, "_pattern_mouse", None)
+        if not state:
+            return None
+        self.pattern_mouse_move(world)
+        if state["stage"] == "spacing":
+            state["stage"] = "fill"
+            return None
+        self._pattern_mouse = None
+        self.plotter.remove_actor("pattern-ghosts", render=False)
+        spec = state["spec"]
+        self._push_history("Pattern")
+        self.apply_pattern(spec)
+        self._editing_pattern = spec
+        self._refresh_pattern_list()
+        return spec
+
+    def _draw_pattern_ghosts(self, spec, state) -> None:
+        from basicam.patterns import placement_matrix, rect_placements
+        from basicam.transforms import transform_mesh
+
+        part = next((p for p in self.parts if p.name in state["spec"].sources), None)
+        if part is None or part.mesh is None:
+            return
+        meshes = [transform_mesh(part.mesh, placement_matrix(p)) for p in rect_placements(spec) if p.key != "0,0"]
+        if not meshes:
+            self.plotter.remove_actor("pattern-ghosts", render=False)
+            return
+        merged = meshes[0]
+        for extra in meshes[1:]:
+            merged = merged.merge(extra)
+        self.plotter.add_mesh(merged, color=theme_color("highlight"), opacity=0.3, name="pattern-ghosts", pickable=False,
+                              render=True)
 
     def _draw_keep_out_fixtures(self) -> None:
         """KEEP OUT fixtures drawn in the keep-out colour (a running job's at its place on the machine)."""
@@ -6469,6 +7801,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             "sketch_workflow": _dc(self.sketch_workflow),
             "sketch_entities": _dc(self.sketch_entities),
             "active_sketch_id": self.active_sketch_id,
+            "patterns": _dc(getattr(self, "patterns", [])),
         }
 
     def _history_restore(self, snap: dict) -> None:
@@ -6482,6 +7815,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.active_setup_index = min(snap["active_setup_index"], max(len(self.setups) - 1, 0))
         self.sketch_workflow = snap["sketch_workflow"]
         self.sketch_entities = snap["sketch_entities"]
+        self.patterns = list(snap.get("patterns", []))
+        if hasattr(self, "pattern_list"):
+            self._editing_pattern = None
+            self._refresh_pattern_list()
         self.active_sketch_id = snap["active_sketch_id"]
         self.selected_cells.clear()
         self.selected_features.clear()
@@ -6566,6 +7903,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             if self.active_sketch_id
             else None
         )
+        if feat is not None and self._pattern_of_copy(feat.feature_id) is not None:
+            ids = self._selected_sketch_feature_ids() or [feat.feature_id]
+            if self.delete_pattern_copies(ids):
+                return
         if feat is not None:
             op_name = getattr(feat, "assigned_operation_name", None)
             if op_name:
@@ -6574,6 +7915,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             self._delete_sketch_feature(feat)
             return
         if 0 <= self.parts_list.currentRow() < len(self.parts):
+            rows = sorted({i.row() for i in self.parts_list.selectedIndexes()} | {self.parts_list.currentRow()})
+            names = [self.parts[r].name for r in rows if 0 <= r < len(self.parts)]
+            if any(self._pattern_of_copy(n) is not None for n in names) and self.delete_pattern_copies(names):
+                return
             self._push_history(f"Delete {self.parts[self.parts_list.currentRow()].name}")
             self.delete_selected_part()
             return
@@ -6727,7 +8072,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         manager = self.sketch_workflow
         if getattr(manager, "last_good", None) is None:
             manager.last_good = LastGoodStateStore()
-        return solve_all(manager, manager.last_good)
+        return solve_all(manager, manager.last_good, hold=getattr(self, "_dimension_hold", ()) or ())
 
     def _revert_sketch_errors(self) -> bool:
         """Esc in the error state: revert each broken sketch to its last good state (or offer to delete it)."""
@@ -7902,7 +9247,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         ("Circle", "Circle", ("Center", "3 point")),
         ("Curve", "Curve", ("3 point arc", "Center arc")),
         ("Spline", "Spline", ("Fit points",)),
-        ("Slot", "Slot", ("Straight",)),
+        ("Slot", "Slot", ("Round ends", "Square ends")),
         ("Polygon", "Polygon", ("6 sides", "3 sides", "4 sides", "5 sides", "8 sides")),
         ("Centerline", "Centerline", ("Two point",)),
     )
@@ -7979,6 +9324,18 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.finish_spline_btn.clicked.connect(self._finish_pending_spline)
         self.finish_spline_btn.hide()
         variant_row.addWidget(self.finish_spline_btn)
+        # v8 Block 3: a square-ended slot's corner radius (0 = sharp, at most half the width; remembered)
+        self.slot_corner_label = QLabel("Corner R")
+        self.slot_corner_radius = QDoubleSpinBox()
+        self.slot_corner_radius.setRange(0.0, 1000.0)
+        self.slot_corner_radius.setDecimals(3)
+        self.slot_corner_radius.setSuffix(" mm")
+        self.slot_corner_radius.setValue(float(self.settings.value("sketch/slot_corner_radius", 0.0, type=float)))
+        self.slot_corner_radius.setToolTip("Square slot ends: corner radius, 0 = sharp; at most half the slot width.")
+        self.slot_corner_radius.valueChanged.connect(lambda v: self.settings.setValue("sketch/slot_corner_radius", float(v)))
+        variant_row.addWidget(self.slot_corner_label)
+        variant_row.addWidget(self.slot_corner_radius)
+        self.sketch_variant.currentTextChanged.connect(self._on_sketch_variant_changed)
         tools_layout.addLayout(variant_row)
         self.smart_dimension_btn = QPushButton("Smart Dimension")
         self.smart_dimension_btn.setCheckable(True)
@@ -8158,6 +9515,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             )
             if entity.construction and entity.kind == "Point":
                 feat.construction = True  # kept reference corners (fillet / chamfer) never get machined
+            feat.regular = bool(getattr(entity, "regular", True))
             created.append(feat)
 
         def resolve(entity_id: str) -> str:
@@ -8170,6 +9528,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 dim.target_ids = [resolve(t) for t in dim.target_ids] or [feat.feature_id]
                 dim.dim_id = f"{feat.feature_id}_{dim.dim_id}"
                 feat.dimensions.append(dim)
+            if getattr(entity, "guide_id", ""):
+                feat.guide_id = resolve(entity.guide_id)
         for relation in result.relations:
             relation.refs = [(resolve(e), i) for e, i in relation.refs]
             manager.relations.append(relation)
@@ -8305,7 +9665,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             except ValueError:
                 return None
             delta += [0.0] * (3 - len(delta))
-            return self._apply_edit(tools.move_copy(selected, delta, copy), "Copy entities" if copy else "Move entities")
+            return self._apply_edit(
+                tools.move_copy(selected, delta, copy, self.sketch_workflow.features),
+                "Copy entities" if copy else "Move entities",
+            )
         return None
 
     # ------------------------------------------------------------ Relations panel (v2 Block 5)
@@ -8486,6 +9849,155 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             labels.append(("  " * count) + self.RELATION_GLYPHS.get(relation.kind, relation.kind[:2]))
         return (np.asarray(positions, dtype=float).reshape(-1, 3), labels)
 
+    # --- v8 Block 4: drag to snap ---------------------------------------------------------------
+    def _drag_snap_world(self, position: QPoint, feat_id: str, ctrl: bool = False):
+        """The cursor on the plane, snapped as when drawing (not to the dragged entity); Ctrl: no snap."""
+        self._snap_exclude = {feat_id}
+        self._snap_disabled = bool(ctrl)
+        try:
+            world = self._world_at_work_plane(position)
+        finally:
+            self._snap_exclude = ()
+            self._snap_disabled = False
+        self._drag_snap = None if ctrl else self._last_snap
+        return world
+
+    def _drop_sketch_point(self) -> Relation | None:
+        """Release after a drag: on a snap target, add the matching relation (same undo step as the drag)."""
+        snap = getattr(self, "_drag_snap", None)
+        self._drag_snap = None
+        if snap is None or self.dragging_sketch is None:
+            return None
+        feat = self.sketch_workflow.get_feature(self.dragging_sketch[0])
+        if feat is None:
+            return None
+        index = self._ref_index_at(feat, snap.point, tolerance=1e-3)
+        relation = self._relation_from_snap(feat, index, snap) if index is not None else None
+        if relation is not None:
+            self.sketch_workflow.relations.append(relation)
+            self.statusBar().showMessage(f"Dropped on {snap.label or snap.kind}: {relation.kind.replace('_', ' ')} added.", 4000)
+        return relation
+
+    def _start_line_move(self, position: QPoint) -> bool:
+        pick = self._sketch_pick_at(position, 8.0)
+        feat = self.sketch_workflow.get_feature(pick.entity_id) if pick is not None and pick.point_index is None else None
+        if feat is None or feat.kind not in ("Line", "Construction line") or len(feat.points) < 2:
+            return False
+        self._snap_disabled = True
+        try:
+            grab = self._world_at_work_plane(position)
+        finally:
+            self._snap_disabled = False
+        if grab is None:
+            return False
+        self._push_history("Move sketch line")
+        self._line_move = {"fid": feat.feature_id, "grab": np.asarray(grab, dtype=float),
+                           "start": np.array(feat.points, dtype=float, copy=True), "snap": None}
+        self.active_sketch_id = feat.feature_id
+        return True
+
+    def _update_line_move(self, position: QPoint, ctrl: bool = False) -> None:
+        """Move the whole line with the cursor; it snaps by whichever end or its midpoint reaches a target."""
+        move = getattr(self, "_line_move", None)
+        if not move:
+            return
+        self._snap_disabled = True
+        try:
+            world = self._world_at_work_plane(position)
+        finally:
+            self._snap_disabled = False
+        if world is None:
+            return
+        start = move["start"]
+        delta = np.asarray(world, dtype=float) - move["grab"]
+        move["snap"] = None
+        if not ctrl:
+            vertices, edges = self._model_snap_sources()
+            best = None
+            for label, point in (("end0", start[0]), ("end1", start[-1]), ("mid", (start[0] + start[-1]) / 2.0)):
+                candidate = point + delta
+                _pt, snap, _c = self.sketch_workflow.resolve_snap(
+                    candidate, tolerance=self._snap_radius_px() * self._mm_per_pixel(candidate),
+                    model_vertices=vertices, model_edges=edges, exclude_ids={move["fid"]})
+                if snap is None or snap.kind in ("OnCurve", "ModelEdge"):
+                    continue  # whole-line moves snap by points
+                gap = float(np.linalg.norm(np.asarray(snap.point, dtype=float) - candidate))
+                if best is None or gap < best[0]:
+                    best = (gap, label, snap, np.asarray(snap.point, dtype=float) - point)
+            if best is not None:
+                delta = best[3]
+                move["snap"] = (best[1], best[2])
+        feat = self.sketch_workflow.get_feature(move["fid"])
+        if feat is None:
+            return
+        before = np.array(feat.points, dtype=float, copy=True)
+        feat.points = start + delta
+        if not self._drag_sketch_point(feat.feature_id, 0, feat.points[0]):
+            feat.points = before
+        self._refresh_sketch_tree()
+        self._refresh_scene(reset_camera=False)
+
+    def _finish_line_move(self) -> None:
+        move = getattr(self, "_line_move", None)
+        self._line_move = None
+        if not move or not move.get("snap"):
+            self._refresh_scene(reset_camera=False)
+            return
+        label, snap = move["snap"]
+        feat = self.sketch_workflow.get_feature(move["fid"])
+        if feat is None:
+            return
+        relation = None
+        if label in ("end0", "end1"):
+            relation = self._relation_from_snap(feat, 0 if label == "end0" else 1, snap)
+        elif snap.entity_id:  # the midpoint dropped on a sketch point
+            other = self.sketch_workflow.get_feature(snap.entity_id)
+            index = self._ref_index_at(other, snap.point, tolerance=1e-3) if other is not None else None
+            if index is not None:
+                relation = Relation("midpoint", [(other.feature_id, index), (feat.feature_id, None)])
+        if relation is not None:
+            self.sketch_workflow.relations.append(relation)
+            self.statusBar().showMessage(f"Dropped on {snap.label or snap.kind}: {relation.kind.replace('_', ' ')} added.", 4000)
+        self._refresh_sketch_tree()
+        self._refresh_scene(reset_camera=False)
+
+    def _dof_hint(self, feat_id: str) -> str:
+        """What is still free on an entity: its degrees of freedom and which motions (v8 Block 4)."""
+        from basicam.sketch_solver import free_motions
+
+        feat = self.sketch_workflow.get_feature(feat_id)
+        if feat is None:
+            return ""
+        if feat.has_error:
+            return f"{feat.name}: {feat.error_message or 'cannot be solved'}."
+        if feat.state == "defined":
+            return f"{feat.name} is fully defined: its relations and dimensions hold it, so it cannot be dragged."
+        owner = feat.owner_sketch_id or "_"
+        result = (getattr(self, "_last_solve_results", {}) or {}).get(owner)
+        key = (feat_id, id(result))
+        cache = getattr(self, "_dof_hint_cache", {})
+        if key in cache:
+            return cache[key]
+        group = [f for f in self.sketch_workflow.features if (f.owner_sketch_id or "_") == owner]
+        ids = {f.feature_id for f in group}
+        relations = [r for r in self.sketch_workflow.relations if set(r.entity_ids()) & ids]
+        count = (result.entity_dof.get(feat_id) if result is not None else None) or 0
+        motions = free_motions(group, relations, feat_id)
+        what = ", ".join(motions) if motions else "its shape"
+        text = (f"{feat.name}: under defined, {count} degree{'s' if count != 1 else ''} of freedom free ({what}). "
+                "Drag it onto the model or other geometry to snap it, or add dimensions.")
+        self._dof_hint_cache = {key: text}
+        return text
+
+    def _show_dof_hint(self, position: QPoint) -> None:
+        pick = self._sketch_pick_at(position, 8.0)
+        feat_id = pick.entity_id if pick is not None else None
+        if feat_id == getattr(self, "_dof_hint_shown", None):
+            return
+        self._dof_hint_shown = feat_id
+        if feat_id is not None:
+            self.statusBar().showMessage(self._dof_hint(feat_id), 6000)
+
     def _drag_sketch_point(self, feat_id: str, display_index: int, new_point) -> bool:
         """Drag to explore: re-solve with the dragged point held at the cursor (spec B8)."""
         from basicam.sketch_solver import SketchSolver, plane_for, reference_points
@@ -8633,6 +10145,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self.frame_label.setWordWrap(True)
         frame_form.addRow(self.frame_label)
         layout.addWidget(self.frame_group)
+        layout.addWidget(self._build_pattern_box())  # v8 Block 8
         layout.addStretch(1)
         return tab
 
@@ -8973,10 +10486,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         size = max(self._scene_extent() * 0.15, 10.0)
         for axis, color in ((frame.x_axis, "axis_x"), (frame.y_axis, "axis_y"), (frame.z_axis, "axis_z")):
-            self.plotter.add_mesh(
+            actor = self.plotter.add_mesh(
                 pv.Line(frame.origin, frame.origin + axis * size), color=theme_color(color), line_width=4,
                 name=f"frame-preview-{color}", pickable=False,
             )
+            set_line_offset(actor, AXIS_OFFSET_UNITS)  # never under coincident model edges (v8 Block 1)
         self.plotter.render()
 
     def _clear_frame_preview(self) -> None:
@@ -9000,12 +10514,53 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if button is not None and not button.isChecked():
             button.setChecked(True)
         variants = next((v for _l, k, v in self.SKETCH_TOOLS if k == kind), ("Default",))
+        self.sketch_variant.blockSignals(True)
         self.sketch_variant.clear()
         self.sketch_variant.addItems(list(variants))
+        if kind == "Slot":  # v8 Block 3: the end style is remembered
+            self.sketch_variant.setCurrentText(str(self.settings.value("sketch/slot_ends", "Round ends")))
+        self.sketch_variant.blockSignals(False)
         self.finish_spline_btn.setVisible(kind == "Spline")
         self.pending_sketch_points.clear()
         self.sketch_chain.reset()
         self._click_snaps.clear()
+        self._slot_from_line = None
+        self._on_sketch_variant_changed(self.sketch_variant.currentText())
+        if kind == "Slot":
+            self._start_slot_from_selected_line()
+
+    def _on_sketch_variant_changed(self, variant: str) -> None:
+        slot = hasattr(self, "sketch_kind") and self.sketch_kind.currentText() == "Slot"
+        if slot and variant:
+            self.settings.setValue("sketch/slot_ends", variant)
+        square = bool(slot and str(variant).startswith("Square"))
+        for widget in (getattr(self, "slot_corner_label", None), getattr(self, "slot_corner_radius", None)):
+            if widget is not None:
+                widget.setVisible(square)
+
+    def _selected_sketch_feature_ids(self) -> list[str]:
+        return [
+            item.data(0, Qt.ItemDataRole.UserRole)[1]
+            for item in self.sketch_tree.selectedItems()
+            if item.data(0, Qt.ItemDataRole.UserRole) and item.data(0, Qt.ItemDataRole.UserRole)[0] == "feature"
+        ]
+
+    def _start_slot_from_selected_line(self) -> bool:
+        """v8 Block 3: a selected sketch line + Slot: the line becomes the slot's centre line; the next
+        click sets the width from the mouse's distance to it."""
+        ids = self._selected_sketch_feature_ids()
+        line = self.sketch_workflow.get_feature(ids[0]) if len(ids) == 1 else None
+        if line is None or line.kind not in ("Line", "Construction line") or len(line.points) < 2:
+            return False
+        self._slot_from_line = line.feature_id
+        self.pending_sketch_points[:] = [np.asarray(line.points[0], dtype=float), np.asarray(line.points[-1], dtype=float)]
+        self._click_snaps = [None, None]
+        self.statusBar().showMessage("Slot from the selected line: move the mouse to set the width, click to lock it.", 6000)
+        return True
+
+    def _slot_corner_mm(self) -> float:
+        box = getattr(self, "slot_corner_radius", None)
+        return float(box.value()) if box is not None else 0.0
 
     def _update_sketch_tab_state(self, editing: bool) -> None:
         """Tools are only live while a sketch is being edited on a plane or face."""
@@ -9126,11 +10681,25 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     # --- Esc: back out one layer per press ------------------------------------------------
     def escape_layered(self) -> None:
+        if getattr(self, "_pattern_mouse", None):
+            self._pattern_mouse = None
+            self.plotter.remove_actor("pattern-ghosts", render=True)
+            self.statusBar().showMessage("Pattern cancelled.", 2000)
+            return
+        if getattr(self, "_pattern_focus", None):
+            self.close_pattern_positions()
+            return
+        if getattr(self, "_table_placing", None):
+            self._cancel_table_placing()
+            return
         if getattr(self, "drag_mode", "") == "part_move":
             self._cancel_part_drag()
             self.statusBar().showMessage("Move cancelled.", 2000)
             return
-        if getattr(self, "_dim_picks", None) or getattr(self, "_pending_dimension", None):
+        if getattr(self, "_pending_dimension", None) is not None or getattr(self, "_editing_dimension", None) is not None:
+            self._reject_dimension_modify()
+            return
+        if getattr(self, "_dim_picks", None):
             self._cancel_dimension()
             self.statusBar().showMessage("Dimension cancelled.", 2000)
             return
@@ -9145,6 +10714,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         if self.pending_sketch_points or self.sketch_chain.active:
             self.pending_sketch_points.clear()
+            self._slot_from_line = None
             self.sketch_chain.reset()
             self._click_snaps.clear()
             self._typed_value = ""
@@ -10112,6 +11682,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
     def _refresh_parts(self) -> None:
         self._refresh_billet_assignment()
+        if hasattr(self, "table_items_list"):
+            self._refresh_table_items()  # v8 Block 7: the part / fixture pickers
         current_row = self.parts_list.currentRow()
         self.parts_list.blockSignals(True)
         self.parts_list.clear()
@@ -10370,6 +11942,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         """Replace the part's geometry with new transformed geometry; dependents follow (one undo step).
         ``carry_billet``: the part's assigned billet (and stock boxes containing it) move with it; off when
         the part is being aligned onto the billet itself (v7 Block 3)."""
+        support = (getattr(self, "part_supports", {}) or {}).get(part.name)
+        if support and support.get("locked") and not getattr(self, "_moving_with_fixture", False):
+            self.statusBar().showMessage(f"{part.name} is locked to its fixture: move the fixture, or untick Lock "
+                                         "to fixture first.", 5000)
+            return
         self._push_history(label)
         index = self.parts.index(part)
         old_mesh = part.mesh
@@ -10681,22 +12258,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _add_origin_axes(self, axis_lengths=None) -> None:
         base = max(self._scene_extent() * 0.4, 25.0)
         lengths = axis_lengths if axis_lengths is not None else (base, base, base)
-        width = self._axis_line_width()
-        for index, (axis, color) in enumerate(zip("XYZ", self._axis_colors())):
-            end = [0.0, 0.0, 0.0]
-            end[index] = float(lengths[index])
-            # v7 Block 8: a dark halo under each axis keeps it readable on light backgrounds and models
-            halo = self.plotter.add_mesh(
-                pv.Line((0, 0, 0), tuple(end)), color=theme_color("axis_outline"), line_width=width + 2.0,
-                name=f"origin-axis-halo-{axis}", pickable=False,
-            )
-            actor = self.plotter.add_mesh(
-                pv.Line((0, 0, 0), tuple(end)), color=color, line_width=width,
-                name=f"origin-axis-{axis}", pickable=False,
-            )
-            for item in (halo, actor):
-                if item is not None:
-                    item.SetPickable(False)
+        # v7 Block 8 halo; v8 Block 1: depth offsets so the colour is never covered by the halo or grid
+        draw_axis_lines(self.plotter, lengths, self._axis_colors(), theme_color("axis_outline"),
+                        self._axis_line_width())
         sphere = pv.Sphere(radius=base * 0.0075, center=(0, 0, 0))
         actor = self.plotter.add_mesh(
             sphere, color=theme_color("origin"), smooth_shading=True, name="origin-point", pickable=False
@@ -10799,6 +12363,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 )
                 if actor is not None:
                     actor.SetPickable(False)
+                    set_line_offset(actor, GRID_OFFSET_UNITS)  # behind the coincident axis lines (v8 Block 1)
             # VTK's cube axes are kept only for the number labels: no grid, axis lines hidden.
             self.plotter.show_grid(
                 grid=False, color=theme_color("grid_label"), xtitle="X", ytitle="Y", ztitle="Z",
@@ -11212,6 +12777,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         self._draw_schematic_path()
         self._draw_ghost_tool()
         self._draw_keep_out_fixtures()
+        self._draw_machine_table()
         self._apply_lighting(render=False)
 
         if reset_camera:
@@ -12651,6 +14217,21 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     if self.sketch_mode.isChecked() and getattr(self, "_modify_mode", None):
                         self.drag_mode = "modify"
                         return True
+                    if getattr(self, "_pattern_mouse", None) and not self.sketch_mode.isChecked():
+                        point = self._ray_point_at_z(self.drag_origin, self._pattern_mouse["z"])
+                        if point is not None:
+                            self.pattern_mouse_click(point)
+                        self.drag_mode = ""
+                        return True
+                    if getattr(self, "_pattern_focus", None):
+                        self.drag_mode = "pattern_box"
+                        return True
+                    if getattr(self, "_table_placing", None) and not self.sketch_mode.isChecked():
+                        point = self._table_point_at(self.drag_origin)
+                        if point is not None:
+                            self._table_place_at(point)
+                        self.drag_mode = ""
+                        return True
                     if self.sketch_mode.isChecked() and self._dimension_tool_active():
                         self._dimension_click(self.drag_origin)
                         self.drag_mode = ""
@@ -12678,7 +14259,11 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                             self.dragging_sketch = hit_handle
                             self.active_sketch_id = hit_handle[0]
                             self.drag_mode = "sketch_drag"
+                            self._drag_snap = None
                             self._refresh_sketch_tree()
+                            return True
+                        if self._start_line_move(self.drag_origin):  # v8 Block 4: a line by its middle
+                            self.drag_mode = "sketch_line_move"
                             return True
                     if getattr(self, "drag_move_button", None) is not None and self.drag_move_button.isChecked() \
                             and self._start_part_drag(self.drag_origin):
@@ -12702,12 +14287,16 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     return False
                 if self.drag_mode == "sketch_drag" and event.buttons() & Qt.MouseButton.LeftButton:
                     if self.dragging_sketch is not None:
-                        new_pt = self._world_at_work_plane(position)
+                        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                        new_pt = self._drag_snap_world(position, self.dragging_sketch[0], ctrl)
                         if new_pt is not None:
                             feat_id, pt_idx = self.dragging_sketch
                             self._drag_sketch_point(feat_id, pt_idx, new_pt)
                             self._refresh_sketch_tree()
                             self._refresh_scene(reset_camera=False)
+                    return True
+                if self.drag_mode == "sketch_line_move" and event.buttons() & Qt.MouseButton.LeftButton:
+                    self._update_line_move(position, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
                     return True
                 if self.drag_mode == "sketch_draw" and event.buttons() & Qt.MouseButton.LeftButton:
                     self._update_sketch_preview(position)
@@ -12734,8 +14323,23 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     self.drag_current = position
                     self._orbit_camera(delta)
                     return True
+                if getattr(self, "_pattern_mouse", None) and not event.buttons() and not self.sketch_mode.isChecked():
+                    point = self._ray_point_at_z(position, self._pattern_mouse["z"])
+                    if point is not None:
+                        self.pattern_mouse_move(point)
+                    return True
+                if getattr(self, "_table_placing", None) and not event.buttons() and not self.sketch_mode.isChecked():
+                    point = self._table_point_at(position)
+                    if point is not None:
+                        self._table_preview_at(point)
+                    return True
                 if self.sketch_mode.isChecked() and not event.buttons():
-                    self._update_sketch_preview(position)
+                    if self._dimension_tool_active():
+                        self._preview_dimension(position)  # v8 Block 2: live dimension before the lock
+                    else:
+                        if not self._sketch_tool_active():
+                            self._show_dof_hint(position)  # v8 Block 4: what is still free
+                        self._update_sketch_preview(position)
                 self._show_hover_note(event)
             elif event_type == QEvent.Type.MouseButtonDblClick:
                 if event.button() == Qt.MouseButton.LeftButton and self.sketch_mode.isChecked():
@@ -12751,6 +14355,18 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 if self.drag_mode == "modify" and event.button() == Qt.MouseButton.LeftButton:
                     self.drag_mode = ""
                     self._modify_click(self.drag_origin, event.position().toPoint())
+                    return True
+                if self.drag_mode == "pattern_box" and event.button() == Qt.MouseButton.LeftButton:
+                    self.drag_mode = ""
+                    end = event.position().toPoint()
+                    keys = self._pattern_focus_keys_in_rect(self.drag_origin, end)
+                    focus = getattr(self, "_pattern_focus", None)
+                    if focus and keys:
+                        if (end - self.drag_origin).manhattanLength() < self.drag_threshold:
+                            key = keys[0]  # a click: toggle that node
+                            self.pattern_focus_choose([key], add=key not in focus["chosen"])
+                        else:
+                            self.pattern_focus_choose(keys)
                     return True
                 if self.drag_mode == "dim_label" and event.button() == Qt.MouseButton.LeftButton:
                     self.drag_mode = ""
@@ -12770,10 +14386,15 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     self._finish_part_drag()
                     return True
                 if self.drag_mode == "sketch_drag" and event.button() == Qt.MouseButton.LeftButton:
+                    self._drop_sketch_point()
                     self.dragging_sketch = None
                     self.drag_mode = ""
                     self._refresh_sketch_tree()
                     self._refresh_scene(reset_camera=False)
+                    return True
+                if self.drag_mode == "sketch_line_move" and event.button() == Qt.MouseButton.LeftButton:
+                    self._finish_line_move()
+                    self.drag_mode = ""
                     return True
                 if self.drag_mode == "select" and event.button() == Qt.MouseButton.LeftButton:
                     end = event.position().toPoint()
@@ -12803,6 +14424,10 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 if self.drag_mode == "orbit" and event.button() == Qt.MouseButton.RightButton:
                     self.drag_mode = ""
                     still = (event.position().toPoint() - self.drag_origin).manhattanLength() < self.drag_threshold
+                    label_hit = self._hit_test_dimension_label(self.drag_origin) if still and self.sketch_mode.isChecked() else None
+                    if label_hit is not None:
+                        self._dimension_context_menu(label_hit, self.drag_origin)
+                        return True
                     if still and self.sketch_mode.isChecked() and (self.sketch_chain.active or self.pending_sketch_points):
                         self._end_sketch_chain()  # right-click > End chain
                     return True
@@ -13051,6 +14676,14 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if self.sketch_workflow.active_plane is None:
             self.set_work_plane(self.work_plane.currentText())
         plane = self.sketch_workflow.active_plane
+        raw_pt = self._raw_plane_point(position, plane_origin)
+        if raw_pt is None:
+            return None
+        return self._snap_plane_point(raw_pt, plane)
+
+    def _raw_plane_point(self, position: QPoint, plane_origin: np.ndarray | None = None) -> np.ndarray | None:
+        """Where the view ray through ``position`` meets the sketch plane (no snapping)."""
+        plane = self.sketch_workflow.active_plane
         normal = plane.normal
         origin = np.asarray(plane_origin, dtype=float) if plane_origin is not None else plane.origin
 
@@ -13074,8 +14707,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if abs(denominator) < 1e-12:
             return None
         distance = float(np.dot(origin - near, normal)) / denominator
-        raw_pt = near + ray * distance
+        return near + ray * distance
 
+    def _snap_plane_point(self, raw_pt: np.ndarray, plane) -> np.ndarray:
+        """Snap a plane point as when drawing (sets ``_last_snap``)."""
+        if getattr(self, "_snap_disabled", False):  # v8 Block 4: Ctrl while dragging
+            self._last_snap = None
+            return plane.project_point_to_plane(raw_pt)
         anchor = self.pending_sketch_points[-1] if self.pending_sketch_points else None
         vertices, edges = self._model_snap_sources()
         snapped_pt, snap, _constraints = self.sketch_workflow.resolve_snap(
@@ -13084,6 +14722,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             tolerance=self._snap_radius_px() * self._mm_per_pixel(raw_pt),
             model_vertices=vertices,
             model_edges=edges,
+            exclude_ids=getattr(self, "_snap_exclude", ()) or (),
         )
         self._last_snap = snap
         return plane.project_point_to_plane(snapped_pt)
@@ -13166,6 +14805,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if kind is None or self._suppress_inference:
             return None
         fid = feat.feature_id
+        if kind == "anchor_origin":
+            return Relation("anchor_origin", [(fid, point_index)])
         if kind == "anchor_model":
             return Relation("anchor_model", [(fid, point_index)], [float(c) for c in snap.point], part_index=snap.part_index)
         if kind == "on_edge":
@@ -13371,7 +15012,8 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     prev = np.asarray(previous.points, dtype=float)
                     geometry = tangent_arc_points(self.pending_sketch_points[-1], prev[-1] - prev[-2], world, plane)
             if geometry is None:
-                geometry = preview_geometry(tool, variant, self.pending_sketch_points, world, plane)
+                geometry = preview_geometry(tool, variant, self.pending_sketch_points, world, plane,
+                                            self._slot_corner_mm() if tool == "Slot" else 0.0)
         try:
             if geometry is not None and len(geometry) >= 2:
                 self.plotter.add_mesh(
@@ -13453,6 +15095,9 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if value is None or value <= 0 or plane is None or not self.pending_sketch_points:
             self.statusBar().showMessage("Type a length such as 25, 25mm or 1in, then Enter.", 4000)
             return
+        if tool == "Slot" and len(self.pending_sketch_points) == 2:
+            self._apply_typed_slot_width(value, plane)
+            return
         start = np.asarray(self.pending_sketch_points[-1 if tool == "Line" else 0], dtype=float)
         cursor = self._last_cursor_world
         direction = (cursor - start) if cursor is not None else np.asarray(plane.u_axis, dtype=float)
@@ -13467,6 +15112,30 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                 feat.feature_id, value * (2.0 if feat.kind == "Circle" else 1.0), self.units.display.value
             )
             self._solve_sketches()
+            self._refresh_sketch_tree()
+            self._refresh_scene(reset_camera=False)
+
+    def _apply_typed_slot_width(self, width: float, plane) -> None:
+        """Typed value + Enter while the slot's width is pending: that exact width, on the cursor's side,
+        held by a width dimension."""
+        c1, c2 = (np.asarray(p, dtype=float) for p in self.pending_sketch_points[:2])
+        u1, u2 = (np.asarray(plane.world_to_uv(p), dtype=float) for p in (c1, c2))
+        axis = u2 - u1
+        length = float(np.linalg.norm(axis))
+        if length < 1e-9:
+            return
+        normal = np.array([-axis[1], axis[0]]) / length
+        cursor = self._last_cursor_world
+        side = 1.0
+        if cursor is not None:
+            side = 1.0 if float(np.dot(np.asarray(plane.world_to_uv(cursor), dtype=float) - u1, normal)) >= 0 else -1.0
+        target = u1 + normal * side * (width / 2.0)
+        count = len(self.sketch_workflow.features)
+        self._add_sketch_click(QPoint(), world=np.asarray(plane.uv_to_world(*target), dtype=float))
+        if len(self.sketch_workflow.features) > count and self.sketch_workflow.features[-1].kind == "Slot":
+            feat = self.sketch_workflow.features[-1]
+            feat.dimensions.append(SketchDimension(f"{feat.feature_id}_slotwidth", "Slot width", "SlotWidth", float(width),
+                                                   target_ids=[feat.feature_id]))
             self._refresh_sketch_tree()
             self._refresh_scene(reset_camera=False)
 
@@ -13490,19 +15159,25 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def _cancel_dimension(self) -> None:
         self._dim_picks = []
         self._dim_plan = None
+        self._dim_live = None
+        self._dim_shift_clicks = {}
         self._pending_dimension = None
         self._editing_dimension = None
+        self._dim_session = None
         editor = getattr(self, "_dimension_editor", None)
         if editor is not None:
             editor.hide()
         if hasattr(self, "plotter"):
-            self.plotter.remove_actor("dimension-preview", render=False)
+            for name in ("dimension-preview", "dimension-preview-label", "dimension-preview-label-labels", "dimension-hover"):
+                self.plotter.remove_actor(name, render=False)
+        self._dim_hover_key = None
 
     def _features_by_id(self) -> dict:
         return {f.feature_id: f for f in self.sketch_workflow.features}
 
-    def _sketch_pick_at(self, position: QPoint, tolerance_px: float = 8.0):
-        """The sketch point (reference point) or entity under the cursor, as a Pick."""
+    def _sketch_pick_at(self, position: QPoint, tolerance_px: float = 10.0):
+        """The sketch point (reference point) or entity under the cursor, as a Pick. Generous tolerance;
+        an end point / centre wins over the entity near it (v8 Block 2)."""
         from basicam.sketch_dimensions import Pick
         from basicam.sketch_solver import reference_points
 
@@ -13528,22 +15203,87 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     d = math.hypot(ax + abx * t - cx, ay + aby * t - cy)
                     if d <= tolerance_px * scale and (best_entity is None or d < best_entity[0]):
                         best_entity = (d, Pick(feat.feature_id, feat.kind, None))
-        if best_point is not None and (best_entity is None or best_point[0] <= best_entity[0] + 2.0 * scale):
+        if best_point is not None and (best_entity is None or best_point[0] <= best_entity[0] + 4.0 * scale):
             return best_point[1]
         return best_entity[1] if best_entity is not None else None
 
-    def _dimension_click(self, position: QPoint) -> None:
-        from basicam.sketch_dimensions import infer_dimension
+    def _model_reference_snap(self, position: QPoint):
+        """A model vertex / circle centre / edge midpoint or edge under the cursor (dimension reference)."""
+        self._last_snap = None
+        if self._world_at_work_plane(position) is None:
+            return None
+        snap = self._last_snap
+        return snap if relation_for_snap(getattr(snap, "kind", None)) in ("anchor_model", "on_edge") else None
 
-        pick = self._sketch_pick_at(position)
-        if pick is not None and len(self._dim_picks) < 2:
-            if any(p.entity_id == pick.entity_id and p.point_index == pick.point_index for p in self._dim_picks):
+    def _model_reference_pick(self, snap):
+        """A construction point (vertex) or line (edge) held to the model, so a sketch entity can be
+        dimensioned to model geometry (v8 Block 2). Returns the Pick of the new reference."""
+        from basicam.sketch_dimensions import Pick
+
+        plane = self.sketch_workflow.active_plane
+        plane_label = plane.name if plane else self.work_plane.currentText()
+        self._push_history("Add dimension reference")
+        if relation_for_snap(snap.kind) == "anchor_model":
+            feat = self.sketch_workflow.create_feature("Point", plane_label, np.asarray([snap.point], dtype=float), construction=True)
+            self.sketch_workflow.relations.append(
+                Relation("anchor_model", [(feat.feature_id, 0)], [float(c) for c in snap.point], part_index=snap.part_index))
+            return Pick(feat.feature_id, "Point", None)
+        segment = np.asarray(snap.segment, dtype=float).reshape(-1, 3)[:2]
+        feat = self.sketch_workflow.create_feature("Construction line", plane_label, segment, construction=True)
+        for index in (0, 1):
+            self.sketch_workflow.relations.append(
+                Relation("anchor_model", [(feat.feature_id, index)], [float(c) for c in segment[index]], part_index=snap.part_index))
+        return Pick(feat.feature_id, "Construction line", None)
+
+    def _dimension_click(self, position: QPoint) -> None:
+        from basicam.sketch_dimensions import Pick, infer_dimension
+
+        if self._pending_dimension is not None or self._editing_dimension is not None:
+            editor = self._dimension_editor
+            self._commit_dimension(editor.text() if editor is not None else "")  # a click elsewhere accepts
+            return
+        if not self._dim_picks:
+            label_hit = self._hit_test_dimension_label(position)
+            if label_hit is not None:  # the tool active: clicking a dimension edits it
+                self._edit_dimension_label(label_hit, position)
                 return
-            plan = infer_dimension(self._dim_picks + [pick])
-            if plan is not None:
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        pick = self._sketch_pick_at(position) if len(self._dim_picks) < 2 else None
+        snap = None
+        if pick is None and len(self._dim_picks) < 2:
+            snap = self._model_reference_snap(position)
+            if snap is not None:
+                probe = Pick("_probe", "Point" if relation_for_snap(snap.kind) == "anchor_model" else "Construction line")
+                if infer_dimension(self._dim_picks + [probe]) is None:
+                    snap = None
+        if pick is not None or snap is not None:
+            if pick is not None and any(p.entity_id == pick.entity_id and p.point_index == pick.point_index for p in self._dim_picks):
+                return
+            if pick is not None and infer_dimension(self._dim_picks + [pick]) is None:
+                pick = None
+            if snap is not None:
+                pick = self._model_reference_pick(snap)
+            if pick is not None:
+                if shift:
+                    world = self._world_at_work_plane(position)
+                    if world is not None:
+                        self._dim_shift_clicks[len(self._dim_picks)] = np.asarray(world, dtype=float)
+                target = self.sketch_workflow.get_feature(pick.entity_id)
+                if target is not None and target.kind == "Polygon" and not getattr(target, "regular", True) \
+                        and infer_dimension(self._dim_picks + [pick]).kind in ("Diameter", "Radius"):
+                    self.statusBar().showMessage("This polygon is unlocked (its guide circle was deleted): dimension "
+                                                 "its points instead.", 5000)
+                    return
                 self._dim_picks.append(pick)
-                self._dim_plan = plan
-                self.statusBar().showMessage("Click where the dimension goes, or pick a second entity.", 4000)
+                self._dim_plan = infer_dimension(self._dim_picks)
+                if self._dim_plan.kind == "SlotWidth" and self._near_slot_corner(pick.entity_id, position):
+                    self._dim_plan.kind = "CornerRadius"  # v8 Block 3: a square slot's corner
+                self._dim_plan.condition = self._shift_condition(self._dim_plan) or self._dim_plan.condition
+                self._dim_live = None
+                self.statusBar().showMessage(
+                    "Move the mouse to choose horizontal / vertical / aligned, then click to place it "
+                    "(or pick a second entity). Esc cancels.", 5000)
+                self._preview_dimension(position)
                 return
         if self._dim_plan is None:
             self.statusBar().showMessage("Pick a line, circle, arc or point to dimension.", 3000)
@@ -13552,102 +15292,434 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if world is not None:
             self._place_dimension(world, position)
 
-    def _place_dimension(self, world, position: QPoint | None = None) -> dict | None:
-        """Placement click: settle the dimension type from the mouse and open the value box."""
+    def _near_slot_corner(self, slot_id: str, position: QPoint) -> bool:
+        """A click on a square slot near one of its corners (the corner radius is dimensioned there)."""
+        from basicam.sketch_solver import plane_for, reference_points
+
+        feat = self.sketch_workflow.get_feature(slot_id)
+        world = self._world_at_work_plane(position)
+        if feat is None or world is None or not slot_is_square(feat):
+            return False
+        plane = plane_for([feat])
+        refs = [np.asarray(plane.world_to_uv(r), dtype=float) for r in reference_points(feat)]
+        c1, c2 = refs[0], refs[1]
+        d = c2 - c1
+        length = float(np.linalg.norm(d)) or 1.0
+        d = d / length
+        n = np.array([-d[1], d[0]])
+        r = float(np.linalg.norm(refs[2] - c1))
+        p = np.asarray(plane.world_to_uv(np.asarray(world, dtype=float)), dtype=float) - (c1 + c2) / 2.0
+        reach = max(float(getattr(feat, "corner_radius", 0.0) or 0.0), 0.3 * r)
+        return abs(float(np.dot(p, d))) > length / 2.0 + r - reach and abs(float(np.dot(p, n))) > r - reach
+
+    def _shift_condition(self, plan) -> str:
+        """Shift-click on a circle / arc picked with another entity: the near side (min) or far side (max)."""
+        from basicam.sketch_dimensions import ROUND_KINDS
+        from basicam.sketch_solver import reference_points
+
+        clicks = getattr(self, "_dim_shift_clicks", {}) or {}
+        if not clicks or plan is None or len(plan.targets) != 2 or plan.kind not in ("Distance", "PointLine"):
+            return ""
+        features = self._features_by_id()
+        for index, click in clicks.items():
+            pick = self._dim_picks[index] if index < len(self._dim_picks) else None
+            feat = features.get(pick.entity_id) if pick is not None else None
+            if feat is None or feat.kind not in ROUND_KINDS or pick.point_index is not None:
+                continue
+            centre = np.asarray(reference_points(feat)[0], dtype=float)
+            other_pick = self._dim_picks[1 - index] if len(self._dim_picks) > 1 else None
+            other = features.get(other_pick.entity_id) if other_pick is not None else None
+            if other is None:
+                continue
+            refs = reference_points(other)
+            toward = np.asarray(refs[other_pick.point_index or 0], dtype=float) if other.kind not in ("Line", "Construction line") \
+                else np.asarray(other.points, dtype=float).mean(axis=0)
+            return "min" if float(np.dot(click - centre, toward - centre)) >= 0.0 else "max"
+        return ""
+
+    def _live_dimension(self, world) -> dict | None:
+        """The dimension as it would be placed at ``world``: type from the cursor side (with a dead band
+        against flicker), label offset and measured value."""
         from basicam.sketch_dimensions import label_anchor_uv, measure, refine_plan
         from basicam.sketch_solver import plane_for
 
-        if self._dim_plan is None:
+        if self._dim_plan is None or world is None:
             return None
         features = self._features_by_id()
         group = [features[t] for t in self._dim_plan.targets if t in features]
+        if not group:
+            return None
         plane = plane_for(group)
         mouse_uv = np.asarray(plane.world_to_uv(np.asarray(world, dtype=float)), dtype=float)
-        plan = refine_plan(self._dim_plan, features, mouse_uv)
+        previous = self._dim_live["plan"].kind if getattr(self, "_dim_live", None) else None
+        band = 6.0 * self._mm_per_pixel(np.asarray(world, dtype=float))
+        plan = refine_plan(self._dim_plan, features, mouse_uv, previous, band)
+        if self._dim_plan.condition in ("min", "max") and plan.kind in ("Distance", "HDistance", "VDistance", "PointLine"):
+            plan.condition = self._dim_plan.condition
         anchor = label_anchor_uv(plan.kind, plan.targets, plan.point_refs, features)
         offset = (mouse_uv - anchor).tolist() if anchor is not None else [0.0, 0.0]
-        measured = measure(plan.kind, plan.targets, plan.point_refs, features)
-        self._pending_dimension = {"plan": plan, "offset": offset, "measured": measured}
-        self._open_dimension_editor(measured, plan.angular or plan.kind == "Angle", position)
+        measured = measure(plan.kind, plan.targets, plan.point_refs, features, plan.condition)
+        return {"plan": plan, "offset": offset, "measured": measured}
+
+    def _preview_dimension(self, position: QPoint) -> None:
+        """Mouse move with Smart Dimension: hover highlight, and after the picks the dimension follows the
+        cursor (switching horizontal / vertical / aligned) until the placement click locks it."""
+        if not self._dimension_tool_active():
+            return
+        self._draw_dimension_hover(position)
+        if self._dim_plan is None or self._pending_dimension is not None or self._editing_dimension is not None:
+            return
+        if self._dim_plan.kind in ("X", "Y"):
+            return  # a single point waits for its second pick (or a placement click: to the origin)
+        live = self._live_dimension(self._world_at_work_plane(position))
+        if live is None:
+            return
+        self._dim_live = live
+        self._draw_dimension_preview(live)
+
+    def _dimension_arrow_size(self, world=None) -> float:
+        point = np.zeros(3) if world is None else np.asarray(world, dtype=float)
+        try:
+            return 9.0 * float(self._mm_per_pixel(point))
+        except Exception:  # noqa: BLE001 - no camera yet
+            return 0.0
+
+    def _draw_dimension_preview(self, live: dict | None) -> None:
+        from basicam.sketch_dimensions import label_geometry, label_text
+
+        if not hasattr(self, "plotter"):
+            return
+        for name in ("dimension-preview", "dimension-preview-label", "dimension-preview-label-labels"):
+            self.plotter.remove_actor(name, render=False)
+        if not live:
+            return
+        plan = live["plan"]
+        features = self._features_by_id()
+        try:
+            segments, label = label_geometry(plan.kind, plan.targets, plan.point_refs, live["offset"], features,
+                                             plan.condition, self._dimension_arrow_size())
+        except (IndexError, ValueError, KeyError):
+            return
+        segments = [s for s in segments if len(s) == 2]
+        if segments:
+            lines = pv.PolyData()
+            lines.points = np.vstack(segments)
+            lines.lines = np.hstack([[2, 2 * i, 2 * i + 1] for i in range(len(segments))])
+            self.plotter.add_mesh(lines, color=theme_color("highlight"), line_width=1.6, name="dimension-preview",
+                                  pickable=False, render=False)
+        if label is not None and live.get("measured") is not None:
+            self.plotter.add_point_labels(
+                np.asarray([label], dtype=float), [label_text(plan.kind, live["measured"], True, self.units.display.value,
+                                                              self._dimension_decimals())],
+                name="dimension-preview-label", font_size=font_px(12), text_color=theme_color("highlight"),
+                shape_opacity=0.0, show_points=False, always_visible=True, pickable=False, render=False)
+        self.plotter.render()
+
+    def _draw_dimension_hover(self, position: QPoint) -> None:
+        """Highlight the entity, end point or centre Smart Dimension would pick under the cursor."""
+        from basicam.sketch_solver import reference_points
+
+        pick = self._sketch_pick_at(position) if len(self._dim_picks) < 2 else None
+        key = None if pick is None else (pick.entity_id, pick.point_index)
+        if key == getattr(self, "_dim_hover_key", None):
+            return
+        self._dim_hover_key = key
+        self.plotter.remove_actor("dimension-hover", render=False)
+        feat = self.sketch_workflow.get_feature(pick.entity_id) if pick is not None else None
+        if feat is not None:
+            if pick.point_index is not None or feat.kind == "Point":
+                refs = reference_points(feat)
+                point = np.asarray(refs[min(pick.point_index or 0, len(refs) - 1)], dtype=float)
+                self.plotter.add_points(point.reshape(1, 3), color=theme_color("highlight"), point_size=13,
+                                        render_points_as_spheres=True, name="dimension-hover", pickable=False, render=False)
+            elif len(feat.points) >= 2:
+                self.plotter.add_mesh(self._sketch_polyline(np.asarray(feat.points, dtype=float)),
+                                      color=theme_color("highlight"), line_width=4.0, name="dimension-hover",
+                                      pickable=False, render=False)
+        self.plotter.render()
+
+    def _place_dimension(self, world, position: QPoint | None = None) -> dict | None:
+        """Placement click: lock the type and position shown live, then open the Modify box."""
+        if self._dim_plan is None:
+            return None
+        live = self._live_dimension(world)
+        if live is None:
+            return None
+        self._dim_live = live
+        self._pending_dimension = live
+        self._draw_dimension_preview(live)
+        plan = live["plan"]
+        self._open_dimension_editor(live["measured"], plan.angular or plan.kind in ("Angle", "LineAngle", "ArcAngle"), position)
         return self._pending_dimension
 
+    # --- the Modify box session: live geometry, Rebuild, Reverse, Esc restores ---------------
+    def _capture_sketch_state(self) -> dict:
+        import copy
+
+        feats = {}
+        for feat in self.sketch_workflow.features:
+            control = getattr(feat, "control_points", None)
+            feats[feat.feature_id] = (
+                np.array(feat.points, dtype=float, copy=True),
+                None if control is None else np.array(control, dtype=float, copy=True),
+                [copy.copy(d) for d in feat.dimensions],
+            )
+        return {"features": feats, "relations": list(self.sketch_workflow.relations)}
+
+    def _restore_sketch_state(self, state: dict) -> None:
+        import copy
+
+        for feat in self.sketch_workflow.features:
+            saved = state["features"].get(feat.feature_id)
+            if saved is None:
+                continue
+            points, control, dims = saved
+            feat.points = np.array(points, dtype=float, copy=True)
+            if control is not None:
+                feat.control_points = np.array(control, dtype=float, copy=True)
+            feat.dimensions = [copy.copy(d) for d in dims]
+        self.sketch_workflow.relations = list(state["relations"])
+
+    def _dimension_decimals(self) -> int | None:
+        value = int(self.settings.value("sketch/dimension_decimals", -1, type=int)) if hasattr(self, "settings") else -1
+        return None if value < 0 else value
+
     def _open_dimension_editor(self, value: float | None, angular: bool, position: QPoint | None) -> None:
+        from basicam.dimension_modify import DimensionModifyBox
+
         editor = self._dimension_editor
         if editor is None:
-            editor = QLineEdit(self.plotter.interactor)
-            editor.setObjectName("dimensionValueBox")
-            editor.setPlaceholderText("value, e.g. 25, 1/2in*2")
-            editor.setFixedWidth(170)
-            editor.returnPressed.connect(lambda: self._commit_dimension(self._dimension_editor.text()))
+            editor = DimensionModifyBox(self.plotter.interactor)
+            editor.accepted.connect(self._commit_dimension)
+            editor.rejected.connect(self._reject_dimension_modify)
+            editor.rebuild.connect(self._rebuild_dimension)
+            editor.reverse.connect(self._reverse_dimension)
+            editor.edited.connect(self._live_dimension_value)
             self._dimension_editor = editor
+        inches = self.units.display is LengthUnit.INCHES
+        editor.step = 1.0 if angular else (0.1 if inches else 1.0)
+        editor.minimum = None
         if value is None:
             editor.setText("")
         elif angular:
             editor.setText(f"{value:.3f}")
         else:
-            shown = value / 25.4 if self.units.display is LengthUnit.INCHES else value
+            shown = value / 25.4 if inches else value
             editor.setText(f"{shown:.4f}".rstrip("0").rstrip("."))
         if position is not None:
             editor.move(position.x() + 12, position.y() + 12)
+        self._dim_session = {"before": self._capture_sketch_state(), "dim": None}
+        editor.adjustSize()
         editor.show()
+        editor.raise_()
         editor.selectAll()
         editor.setFocus()
 
-    def _commit_dimension(self, text: str):
-        """Enter in the value box: add the dimension (or edit the one double-clicked)."""
-        from basicam.sketch_dimensions import parse_dimension_expression
+    def _session_dimension(self):
+        """The dimension being modified: the edited one, or the new one once a value was applied."""
+        if self._editing_dimension is not None:
+            feat = self.sketch_workflow.get_feature(self._editing_dimension[0])
+            return next((d for d in (feat.dimensions if feat else []) if d.dim_id == self._editing_dimension[1]), None)
+        session = getattr(self, "_dim_session", None)
+        return session.get("dim") if session else None
+
+    def _parse_dimension_text(self, text: str, kind: str):
+        from basicam.sketch_dimensions import ANGULAR_KINDS, parse_dimension_expression
 
         default_mm = 25.4 if self.units.display is LengthUnit.INCHES else 1.0
+        value = parse_dimension_expression(text, default_mm, angular=kind in ANGULAR_KINDS)
+        if value is None or (kind not in ANGULAR_KINDS and kind not in ("X", "Y", "Z") and value <= 0):
+            return None
+        return float(value)
+
+    def _dimension_hold_points(self, dim) -> list[tuple[str, int]]:
+        """Reverse direction: the points that stay while ``dim`` changes (default: the first pick stays)."""
+        targets, refs = list(dim.target_ids), list(dim.point_refs)
+        side = 1 if getattr(dim, "hold", 0) else 0
+        kind = dim.kind
+        if not targets:
+            return []
+        if kind in ("Length", "LineAngle"):
+            return [(targets[0], side)]
+        if kind in ("HDistance", "VDistance", "Distance") and len(targets) == 2:
+            index = min(side, len(targets) - 1)
+            return [(targets[index], refs[index] if index < len(refs) else 0)]
+        if kind == "Angle" and len(targets) == 2:
+            return [(targets[side], 0), (targets[side], 1)]
+        if kind == "PointLine" and len(targets) == 2:
+            return [(targets[1], 0), (targets[1], 1)] if side == 0 else [(targets[0], refs[0] if refs else 0)]
+        if kind in ("ArcLength", "ArcAngle"):
+            return [(targets[0], 1 + side)]
+        return []
+
+    def _apply_dimension_value(self, value: float):
+        """Set the value from the geometry as it was when the box opened (live, no history entry)."""
+        session = getattr(self, "_dim_session", None)
+        if session is None:
+            return None
+        self._restore_sketch_state(session["before"])
         if self._editing_dimension is not None:
-            feature_id, dim_id = self._editing_dimension
-            feat = self.sketch_workflow.get_feature(feature_id)
-            dim = next((d for d in (feat.dimensions if feat else []) if d.dim_id == dim_id), None)
-            value = parse_dimension_expression(text, default_mm, angular=dim is not None and dim.kind == "Angle")
-            self._cancel_dimension()
-            if dim is None or value is None:
+            dim = self._session_dimension()
+            if dim is None:
                 return None
-            self._push_history("Edit sketch dimension")
             dim.value = float(value)
             dim.driving = True
+        else:
+            pending = self._pending_dimension
+            if pending is None:
+                return None
+            plan = pending["plan"]
+            owner = self.sketch_workflow.get_feature(plan.owner)
+            if owner is None:
+                return None
+            dim = session.get("dim")
+            if dim is None:
+                number = sum(len(f.dimensions) for f in self.sketch_workflow.features) + 1
+                dim = SketchDimension(
+                    f"{owner.feature_id}_{plan.kind.lower()}_{number}", plan.kind, plan.kind, float(value),
+                    target_ids=list(plan.targets), point_refs=list(plan.point_refs),
+                    label_offset=[float(c) for c in pending["offset"]], condition=plan.condition,
+                )
+                session["dim"] = dim
+            dim.value = float(value)
+            owner.dimensions.append(dim)
+        self._dimension_hold = self._dimension_hold_points(dim)
+        try:
             self._refresh_sketch_tree()
-            self._refresh_scene(reset_camera=False)
-            return dim
+        finally:
+            self._dimension_hold = ()
+        self._refresh_scene(reset_camera=False)
+        return dim
+
+    def _live_dimension_value(self, text: str) -> None:
+        kind = self._modify_kind()
+        value = self._parse_dimension_text(text, kind) if kind else None
+        if value is not None:
+            self._apply_dimension_value(value)
+
+    def _modify_kind(self) -> str:
+        if self._editing_dimension is not None:
+            dim = self._session_dimension()
+            return dim.kind if dim is not None else ""
         pending = self._pending_dimension
-        if pending is None:
+        return pending["plan"].kind if pending else ""
+
+    def _rebuild_dimension(self, text: str) -> None:
+        kind = self._modify_kind()
+        value = self._parse_dimension_text(text, kind) if kind else None
+        if value is None:
+            self.statusBar().showMessage(f"Could not read '{text}'. Try 25, 25mm, 1/2in*2 or (3 ft)/4.", 5000)
+            return
+        self._apply_dimension_value(value)
+        if self._dimension_editor is not None:
+            self._dimension_editor.setFocus()
+
+    def _reverse_dimension(self) -> None:
+        """Flip which side moves, and re-apply the value with the other side held."""
+        editor = self._dimension_editor
+        kind = self._modify_kind()
+        value = self._parse_dimension_text(editor.text() if editor is not None else "", kind) if kind else None
+        if value is None:
+            return
+        dim = self._apply_dimension_value(value)
+        if dim is None:
+            return
+        dim.hold = 0 if getattr(dim, "hold", 0) else 1
+        session = self._dim_session
+        if session is not None and self._editing_dimension is not None:
+            # the edited dimension's hold lives in the restored copy: keep the flip across restores
+            for saved in session["before"]["features"].get(self._editing_dimension[0], (None, None, []))[2]:
+                if saved.dim_id == dim.dim_id:
+                    saved.hold = dim.hold
+        self._apply_dimension_value(value)
+        self.statusBar().showMessage("Reverse direction: the other side moves.", 3000)
+
+    def _reject_dimension_modify(self) -> None:
+        """✗ / Esc in the Modify box: restore the geometry as it was and drop the new dimension."""
+        session = getattr(self, "_dim_session", None)
+        if session is not None:
+            self._restore_sketch_state(session["before"])
+        self._cancel_dimension()
+        self._refresh_sketch_tree()
+        self._refresh_scene(reset_camera=False)
+        self.plotter.interactor.setFocus()
+        self.statusBar().showMessage("Dimension cancelled.", 2000)
+
+    def _ask_driven_dimension(self) -> bool:
+        """An over-defining dimension: True = make it driven, False = leave it driving (SOLIDWORKS)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Make dimension driven?")
+        box.setText("Adding this dimension will make the sketch over defined or unable to solve.")
+        driven = box.addButton("Make this dimension driven", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Leave this dimension driving", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(driven)
+        box.exec()
+        return box.clickedButton() is driven
+
+    def _commit_dimension(self, text: str):
+        """✓ / Enter: apply the value and finish (one undo step); the tool stays active."""
+        kind = self._modify_kind()
+        if not kind:
             return None
-        plan = pending["plan"]
-        value = parse_dimension_expression(text, default_mm, angular=plan.kind == "Angle")
-        if value is None or (plan.kind != "Angle" and plan.kind not in ("X", "Y", "Z") and value <= 0):
+        value = self._parse_dimension_text(text, kind)
+        if value is None:
             self.statusBar().showMessage(f"Could not read '{text}'. Try 25, 25mm, 1/2in*2 or (3 ft)/4.", 5000)
             return None
-        owner = self.sketch_workflow.get_feature(plan.owner)
-        if owner is None:
+        editing = self._editing_dimension is not None
+        if getattr(self, "_dim_session", None) is None:
+            # committed without the Modify box (the dimension text field): its caller recorded the undo step
+            self._dim_session = {"before": self._capture_sketch_state(), "dim": None, "implicit": True}
+        dim = self._apply_dimension_value(value)
+        session = self._dim_session
+        if dim is None or session is None:
             self._cancel_dimension()
             return None
         unit_text, sig_figs = describe_length_text(text, self.units.display.value)
-        number = sum(len(f.dimensions) for f in self.sketch_workflow.features) + 1
-        dim = SketchDimension(
-            f"{owner.feature_id}_{plan.kind.lower()}_{number}", plan.kind, plan.kind, float(value),
-            target_ids=list(plan.targets), point_refs=list(plan.point_refs),
-            label_offset=[float(c) for c in pending["offset"]], unit_text=unit_text, sig_figs=sig_figs,
-        )
-        self._push_history("Add dimension")
-        owner.dimensions.append(dim)
+        if not editing:
+            dim.unit_text, dim.sig_figs = unit_text, sig_figs
+        if not session.get("implicit"):
+            after = self._capture_sketch_state()
+            self._restore_sketch_state(session["before"])
+            self._push_history("Edit sketch dimension" if editing else "Add dimension")
+            self._restore_sketch_state(after)
+        owner_id = (self._editing_dimension[0] if editing else self._pending_dimension["plan"].owner)
+        dim_id = dim.dim_id
         self._cancel_dimension()
         self._refresh_sketch_tree()
-        result = (getattr(self, "_last_solve_results", {}) or {}).get(owner.owner_sketch_id or "_")
-        if result is not None and result.state == "error":
-            reply = QMessageBox.question(
-                self, "Over-defined sketch",
-                "This dimension over-defines the sketch. Make this dimension driven?\n\n"
-                "Yes: it only reports the geometry. No: keep it driving (the sketch stays in error until fixed).",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                dim.driving = False
-                self._refresh_sketch_tree()
+        owner = self.sketch_workflow.get_feature(owner_id)
+        dim = next((d for d in (owner.dimensions if owner else []) if d.dim_id == dim_id), dim)
+        result = (getattr(self, "_last_solve_results", {}) or {}).get(owner.owner_sketch_id or "_") if owner else None
+        if result is not None and result.state == "error" and self._ask_driven_dimension():
+            dim.driving = False
+            self._refresh_sketch_tree()
         self._refresh_scene(reset_camera=False)
+        self.plotter.interactor.setFocus()
         return dim
+
+    def _set_dimension_driving(self, hit: tuple[str, str], driving: bool) -> None:
+        """Right-click > Driven / Driving on a dimension."""
+        feat = self.sketch_workflow.get_feature(hit[0])
+        dim = next((d for d in (feat.dimensions if feat else []) if d.dim_id == hit[1]), None)
+        if dim is None or dim.driving == driving:
+            return
+        self._push_history("Driving dimension" if driving else "Driven dimension")
+        dim.driving = driving
+        self._refresh_sketch_tree()
+        self._refresh_scene(reset_camera=False)
+
+    def _dimension_context_menu(self, hit: tuple[str, str], position: QPoint) -> None:
+        feat = self.sketch_workflow.get_feature(hit[0])
+        dim = next((d for d in (feat.dimensions if feat else []) if d.dim_id == hit[1]), None)
+        if dim is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Edit value…", lambda: self._edit_dimension_label(hit, position))
+        driven = menu.addAction("Driven")
+        driven.setCheckable(True)
+        driven.setChecked(not dim.driving)
+        driven.toggled.connect(lambda on: self._set_dimension_driving(hit, not on))
+        menu.exec(self.plotter.interactor.mapToGlobal(position))
 
     def _update_driven_dimensions(self) -> None:
         from basicam.sketch_dimensions import measure
@@ -13656,7 +15728,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         for feat in self.sketch_workflow.features:
             for dim in feat.dimensions:
                 if not dim.driving and dim.target_ids:
-                    value = measure(dim.kind, dim.target_ids, dim.point_refs, features)
+                    value = measure(dim.kind, dim.target_ids, dim.point_refs, features, getattr(dim, "condition", ""))
                     if value is not None:
                         dim.value = float(value)
 
@@ -13666,21 +15738,28 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
 
         features = self._features_by_id()
         unit = self.units.display.value
+        arrow = self._dimension_arrow_size()
+        decimals = self._dimension_decimals()
         out = []
         for feat in self.sketch_workflow.features:
             for dim in feat.dimensions:
                 targets = dim.target_ids or [feat.feature_id]
                 try:
-                    segments, label = label_geometry(dim.kind, targets, dim.point_refs, dim.label_offset, features)
+                    segments, label = label_geometry(dim.kind, targets, dim.point_refs, dim.label_offset, features,
+                                                     getattr(dim, "condition", ""), arrow)
                 except (IndexError, ValueError, KeyError):
                     continue
                 if label is None:
                     continue
-                out.append((feat.feature_id, dim.dim_id, np.asarray(label, dtype=float), segments, label_text(dim.kind, dim.value, dim.driving, unit)))
+                out.append((feat.feature_id, dim.dim_id, np.asarray(label, dtype=float), segments,
+                            label_text(dim.kind, dim.value, dim.driving, unit, decimals)))
         return out
 
     def _draw_dimensions(self) -> None:
         labels = self._dimension_labels()
+        if getattr(self, "_pending_dimension", None) is not None and getattr(self, "_dim_session", None) \
+                and self._dim_session.get("dim") is None:
+            self._draw_dimension_preview(self._pending_dimension)  # locked, waiting for its value
         if not labels:
             return
         segments = [s for _f, _d, _p, segs, _t in labels for s in segs if len(s) == 2]
@@ -13690,11 +15769,20 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             lines.points = points
             lines.lines = np.hstack([[2, 2 * i, 2 * i + 1] for i in range(len(segments))])
             self.plotter.add_mesh(lines, color=theme_color("muted"), line_width=1.0, name="sketch-dimension-lines", pickable=False)
-        self.plotter.add_point_labels(
-            np.vstack([p for _f, _d, p, _s, _t in labels]), [t for *_r, t in labels], name="sketch-dimension-labels",
-            font_size=12, text_color=theme_color("text"), shape_opacity=0.0, show_points=False,
-            always_visible=True, pickable=False,
-        )
+        # driving dimensions in the text colour; driven ones grey, in brackets (SOLIDWORKS)
+        for name, rows, colour in (
+            ("sketch-dimension-labels", [r for r in labels if not r[4].startswith("(")], theme_color("text")),
+            ("sketch-dimension-labels-driven", [r for r in labels if r[4].startswith("(")], theme_color("muted")),
+        ):
+            if not rows:
+                for actor_name in (name, f"{name}-labels"):
+                    self.plotter.remove_actor(actor_name, render=False)
+                continue
+            self.plotter.add_point_labels(
+                np.vstack([p for _f, _d, p, _s, _t in rows]), [t for *_r, t in rows], name=name,
+                font_size=font_px(12), text_color=colour, shape_opacity=0.0, show_points=False,
+                always_visible=True, pickable=False,
+            )
 
     def _hit_test_dimension_label(self, position: QPoint, tolerance_px: float = 14.0) -> tuple[str, str] | None:
         if not hasattr(self, "plotter") or self.plotter.render_window.GetSize()[1] == 0:
@@ -13737,7 +15825,7 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
             return
         self._cancel_dimension()
         self._editing_dimension = hit
-        self._open_dimension_editor(dim.value, dim.kind == "Angle", position)
+        self._open_dimension_editor(dim.value, dim.kind in ("Angle", "LineAngle", "ArcAngle"), position)
 
     def _create_slot(self, c1, c2, width_point, plane, plane_label: str, construction: bool):
         """Straight slot: arc centres c1, c2; the third click sets the half width."""
@@ -13752,12 +15840,28 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
         if half < 1e-6:
             self.statusBar().showMessage("Move the third click off the slot's centre line to set its width.", 4000)
             return None
-        control, outline = sample_slot(c1, c2, 2.0 * half, plane)
+        square = self.sketch_variant.currentText().startswith("Square") if hasattr(self, "sketch_variant") else False
+        corner = 0.0
+        if square:
+            corner = min(max(self._slot_corner_mm(), 0.0), half)
+            if self._slot_corner_mm() > half + 1e-9:
+                self.statusBar().showMessage(f"Corner radius limited to half the slot width ({half:.3f} mm).", 4000)
+        control, outline = sample_slot(c1, c2, 2.0 * half, plane, "square" if square else "round", corner)
         self._push_history("Add sketch feature")
-        return self.sketch_workflow.create_feature(
+        feat = self.sketch_workflow.create_feature(
             "Slot", plane_label, outline, construction=construction,
-            parent_feature_id=None, variant="Straight", control_points=control,
+            parent_feature_id=None, variant=SLOT_SQUARE if square else "Straight", control_points=control,
         )
+        feat.corner_radius = corner
+        line = self.sketch_workflow.get_feature(getattr(self, "_slot_from_line", None) or "")
+        if line is not None:
+            # v8 Block 3: the line becomes the slot's centre line (construction) and keeps its relations
+            line.kind = "Construction line"
+            line.construction = True
+            for index in (0, 1):
+                self.sketch_workflow.relations.append(Relation("coincident", [(feat.feature_id, index), (line.feature_id, index)]))
+            self._slot_from_line = None
+        return feat
 
     def _sketch_clicks_needed(self, kind: str) -> int:
         variant = self.sketch_variant.currentText() if hasattr(self, "sketch_variant") else ""
@@ -13895,6 +15999,13 @@ class BasiCAMWindow(CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
                     "Polygon", plane_label, outline, construction=is_const,
                     parent_feature_id=None, variant=variant, control_points=control,
                 )
+                # equilateral, guided by a construction circle through the vertices; deleting that circle
+                # unlocks the polygon so its points can be dragged on their own
+                guide = self.sketch_workflow.create_feature(
+                    "Circle", plane_label, sample_circle_points(first, second, plane), construction=True,
+                    parent_feature_id=None, variant="Polygon guide",
+                )
+                feat.guide_id, feat.regular = guide.feature_id, True
             elif kind == "Centerline":
                 self._push_history("Add sketch feature")
                 feat = self.sketch_workflow.create_feature(

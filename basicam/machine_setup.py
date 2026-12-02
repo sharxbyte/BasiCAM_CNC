@@ -8,7 +8,7 @@ machine. Controller settings are never changed from here; the window only record
 from __future__ import annotations
 
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from basicam.aux_editor import AuxiliariesBox
 from basicam.machine_types import LAYOUT_LABELS, PROCESSES
@@ -52,11 +52,20 @@ class MachineSetupDialog(QDialog):
         self.machine = machine
         self.reported = controller_values(settings or {}, axes)
         self.choice = ""  # "finish", "skip" or "never"
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
         intro = QLabel("Tell BasiCAM about this machine. Values the controller reported are filled in and shown on the "
                        "right; nothing is sent to the controller from here.")
         intro.setWordWrap(True)
-        layout.addWidget(intro)
+        outer.addWidget(intro)
+        # v8: tabs - Machine (as before, plus Tool holding) and the optional Table
+        self.tabs = QTabWidget()
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.tabs.addTab(scroll, "Machine")
+        outer.addWidget(self.tabs, 1)
 
         general = QGroupBox("Machine")
         form = QFormLayout(general)
@@ -156,6 +165,30 @@ class MachineSetupDialog(QDialog):
         eform.addRow("", self.soft_limits)
         layout.addWidget(extras)
 
+        from basicam.tool_holding_ui import ToolHoldingEditor
+
+        self.holding_editor = ToolHoldingEditor()  # v8 Block 6
+        self.holding_editor.load(getattr(machine, "tool_holding", {}) or {})
+        layout.addWidget(self.holding_editor)
+
+        # v8 Block 7: the optional Table tab (setup finishes without it)
+        from basicam.machine_table_ui import TableEditor
+
+        table_page = QWidget()
+        table_layout = QVBoxLayout(table_page)
+        note = QLabel("Optional. Model the machine table and its T-slots to draw them, snap clamps into the slots "
+                      "and keep the tool above the table top. Saved with this machine until you change it.")
+        note.setWordWrap(True)
+        table_layout.addWidget(note)
+        self.table_editor = TableEditor()
+        self.table_editor.load(getattr(machine, "table", {}) or {})
+        table_layout.addWidget(self.table_editor)
+        table_layout.addStretch(1)
+        table_scroll = QScrollArea()
+        table_scroll.setWidgetResizable(True)
+        table_scroll.setWidget(table_page)
+        self.tabs.addTab(table_scroll, "Table")
+
         buttons = QDialogButtonBox()
         self.finish_button = QPushButton("Save to this machine")
         self.skip_button = QPushButton("Skip for now")
@@ -164,7 +197,7 @@ class MachineSetupDialog(QDialog):
             button.setAutoDefault(False)
             button.clicked.connect(lambda _c=False, c=choice: self._choose(c))
             buttons.addButton(button, QDialogButtonBox.ButtonRole.ActionRole)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
 
     def _with_reported(self, field: QWidget, key: str, text) -> QWidget:
         """The field with what the controller reported beside it (or nothing)."""
@@ -195,6 +228,8 @@ class MachineSetupDialog(QDialog):
         machine.probe_present = self.probe.isChecked()
         machine.probe_plate_mm = float(self.plate.value())
         machine.tool_change_mode = self.tool_change.currentText()
+        machine.tool_holding = self.holding_editor.holding()
+        machine.table = self.table_editor.table()
         machine.setup_done = True
 
     def _choose(self, choice: str) -> None:
