@@ -51,8 +51,9 @@ def tool_colour_legend() -> str:
 class ToolLibraryDialog(QDialog):
     def __init__(self, tools: list[ToolDefinition], parent=None, machine_store=None, material_store=None,
                  picker: bool = False, connect_callback=None, is_connected=None, on_change=None,
-                 inches: bool = False) -> None:
+                 inches: bool = False, holding: dict | None = None) -> None:
         super().__init__(parent)
+        self.holding = holding  # v8 Block 6: the current machine's tool holding (None: no machine)
         self.inches = bool(inches)  # lengths shown in the display unit; stored in mm
         self._flute_linked = True  # flute length follows the cutting length until edited
         self._syncing = False
@@ -131,6 +132,12 @@ class ToolLibraryDialog(QDialog):
         self.tool_type.addItems(TOOL_TYPES)
         self.tool_type.setToolTip("Cutter geometry category used to generate default profile shapes")
         identity.addRow("Cutter type", self.tool_type)
+        self.holder_combo = QComboBox()  # v8 Block 6
+        self.holder_combo.setObjectName("toolHolderCombo")
+        self.holder_combo.setToolTip("The collet or chuck this tool sits in (from the machine's Tool holding); "
+                                     "it sets the holder envelope the motion guard checks.")
+        self._fill_holders()
+        identity.addRow("Holder / collet", self.holder_combo)
         fields_layout.addLayout(identity)
 
         unit = "in" if self.inches else "mm"
@@ -188,6 +195,7 @@ class ToolLibraryDialog(QDialog):
         self.spiral_flutes_box.toggled.connect(lambda *_: (self._apply_type_visibility(), self._update_preview(silent=True)))
         dimensions.addRow("", self.spiral_flutes_box)
         self.fields["cutting_length_mm"].valueChanged.connect(self._cutting_length_changed)
+        self.fields["shank_diameter_mm"].valueChanged.connect(self._auto_holder)
         self.fields["flute_length_mm"].valueChanged.connect(self._flute_length_changed)
         self.tool_type.currentTextChanged.connect(self._apply_type_visibility)
         fields_layout.addLayout(dimensions)
@@ -335,6 +343,38 @@ class ToolLibraryDialog(QDialog):
         return True
 
     # ------------------------------------------------------------ unsaved tool edits (v3 Block 3)
+    NO_HOLDER = "(not set)"
+
+    def _fill_holders(self) -> None:
+        from basicam.tool_holding import holders_for
+
+        self.holder_combo.clear()
+        self.holder_combo.addItem(self.NO_HOLDER)
+        if self.holding is not None:
+            for holder in holders_for(self.holding):
+                self.holder_combo.addItem(holder.label)
+
+    def _auto_holder(self, *_args) -> None:
+        """A new shank size with no holder chosen (or one that cannot clamp it): pick the tightest fit."""
+        if self._syncing or self.holding is None:
+            return
+        from basicam.tool_holding import holder_for_shank
+
+        current = self._chosen_holder()
+        shank = self._value_mm("shank_diameter_mm")
+        if current is not None and current.holds(shank):
+            return
+        fit = holder_for_shank(self.holding, shank)
+        self.holder_combo.setCurrentIndex(max(0, self.holder_combo.findText(fit.label)) if fit is not None else 0)
+
+    def _chosen_holder(self):
+        from basicam.tool_holding import holder_by_label
+
+        label = self.holder_combo.currentText()
+        if label == self.NO_HOLDER or self.holding is None:
+            return None
+        return holder_by_label(self.holding, label)
+
     def _form_state(self) -> tuple:
         rows = []
         for row in range(self.profile_table.rowCount()):
@@ -342,7 +382,8 @@ class ToolLibraryDialog(QDialog):
             rows.append(tuple(c.text().strip() if c is not None else "" for c in cells))
         values = tuple(round(float(field.value()), 6) for field in self.fields.values())
         spiral = bool(getattr(self, "spiral_flutes_box", None) is not None and self.spiral_flutes_box.isChecked())
-        return (self.name.text().strip(), self.tool_type.currentText(), values, tuple(rows), spiral)
+        holder = self.holder_combo.currentText() if hasattr(self, "holder_combo") else ""
+        return (self.name.text().strip(), self.tool_type.currentText(), values, tuple(rows), spiral, holder)
 
     def _set_baseline(self) -> None:
         self._baseline = self._form_state()
@@ -459,6 +500,8 @@ class ToolLibraryDialog(QDialog):
             self.spiral_flutes_box.setChecked(bool(getattr(tool, "spiral_flutes", False)))
             self._profile_mode = tool.profile_mode
             self._set_profile_table(tool.profile_points)
+            index = self.holder_combo.findText(getattr(tool, "holder", "") or "")
+            self.holder_combo.setCurrentIndex(max(0, index))
         finally:
             self._syncing = False
         self._apply_type_visibility()
@@ -507,6 +550,12 @@ class ToolLibraryDialog(QDialog):
         for key, field in self.fields.items():
             self.dimensions_form.setRowVisible(field, key in visible)
         head = kind in {"T-slot cutter", "Dovetail cutter", "Fly cutter"}
+        from basicam.tooling import count_label
+
+        count_row = self.dimensions_form.labelForField(self.fields["flute_count"])
+        if count_row is not None:  # v8 Block 5: Flutes / Teeth / Inserts
+            count_row.setText(count_label(kind))
+        self.fields["flute_count"].setRange(1 if kind == "Fly cutter" else 0, 8 if kind == "Fly cutter" else 64)
         # v7 Block 5: reamers are straight-fluted unless Spiral flutes is ticked
         box = getattr(self, "spiral_flutes_box", None)
         if box is not None:
@@ -538,6 +587,11 @@ class ToolLibraryDialog(QDialog):
         for key, field in self.fields.items():
             values[key] = int(field.value()) if key == "flute_count" else self._value_mm(key)
         values["spiral_flutes"] = bool(self.spiral_flutes_box.isChecked())
+        holder = self._chosen_holder()
+        values["holder"] = holder.label if holder is not None else ""
+        if holder is not None:  # the collet nut / chuck body is the holder envelope
+            values["holder_diameter_mm"] = holder.nut_diameter_mm
+            values["holder_length_mm"] = holder.nut_length_mm
         points = []
         for row in range(self.profile_table.rowCount()):
             radius_item = self.profile_table.item(row, 0)
@@ -666,6 +720,12 @@ class ToolLibraryDialog(QDialog):
             QMessageBox.warning(self, "Invalid tool", str(error))
             return False
         problems = validate_tool(tool)
+        if self.holding is not None:  # v8 Block 6: a shank the machine cannot clamp is refused
+            from basicam.tool_holding import holding_problem
+
+            reason = holding_problem(self.holding, tool.shank_diameter_mm, tool.holder)
+            if reason:
+                problems.append(reason)
         if problems:
             QMessageBox.warning(self, "Invalid tool", "\n".join(problems))
             return False

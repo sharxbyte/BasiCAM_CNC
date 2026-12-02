@@ -119,6 +119,9 @@ def _serialize_sketch_feature(feat: ParametricSketchFeature) -> dict[str, Any]:
             np.asarray(feat.control_points, dtype=float).tolist()
             if getattr(feat, "control_points", None) is not None else None
         ),
+        "corner_radius": float(getattr(feat, "corner_radius", 0.0) or 0.0),
+        "regular": bool(getattr(feat, "regular", True)),
+        "guide_id": str(getattr(feat, "guide_id", "") or ""),
     }
 
 
@@ -138,6 +141,8 @@ def _deserialize_sketch_feature(data: dict[str, Any]) -> ParametricSketchFeature
             sig_figs=int(d.get("sig_figs", 4)),
             point_refs=[int(i) for i in d.get("point_refs", []) or []],
             label_offset=[float(v) for v in d.get("label_offset", []) or []],
+            condition=str(d.get("condition", "") or ""),
+            hold=int(d.get("hold", 0) or 0),
         )
         for d in data.get("dimensions", [])
     ]
@@ -170,6 +175,9 @@ def _deserialize_sketch_feature(data: dict[str, Any]) -> ParametricSketchFeature
             np.asarray(data["control_points"], dtype=float).reshape(-1, 3)
             if data.get("control_points") is not None else None
         ),
+        corner_radius=float(data.get("corner_radius", 0.0) or 0.0),
+        regular=bool(data.get("regular", True)),
+        guide_id=str(data.get("guide_id", "") or ""),
     )
 
 

@@ -83,6 +83,7 @@ class SolveResult:
     free_ids: list[str] = field(default_factory=list)
     conflicting_ids: list[str] = field(default_factory=list)  # relation / dimension ids
     message: str = ""
+    entity_dof: dict = field(default_factory=dict)  # v8 Block 4: degrees of freedom each free entity has
 
 
 # ---------------------------------------------------------------------- plane helpers
@@ -146,6 +147,7 @@ class _Builder:
         self.cons_owner: list[str] = []  # constraint handle (1-based) -> owner id
         self.extra: dict[str, Any] = {}
         self._origin = None
+        self._polygon_guides: list[tuple[str, str]] = []
 
     def uv(self, world) -> tuple[float, float]:
         return self.plane.world_to_uv(np.asarray(world, dtype=float))
@@ -218,32 +220,36 @@ class _Builder:
                 arc1 = s.add_arc(nm, p[0], p[2], p[3], wp)
                 arc2 = s.add_arc(nm, p[1], p[4], p[5], wp)
                 lines = [s.add_line_2d(p[3], p[4], wp), s.add_line_2d(p[5], p[2], wp)]
-                # Semicircle ends: each arc's centre on its diameter, both diameters perpendicular to
-                # one side, equal radii (arc ends stay on their circle implicitly). Tangent
-                # constraints give a rank-deficient system at an exact slot, so they are not used.
-                d1, d2 = s.add_line_2d(p[2], p[3], wp), s.add_line_2d(p[4], p[5], wp)
+                # Semicircle ends: every arc end lies on a radius perpendicular to the centre line, equal
+                # radii (arc ends stay on their circle implicitly). Tangent constraints give a rank-
+                # deficient system at an exact slot, and a point-on-line constraint for the centres made
+                # the solver shrink a free slot (v8 Block 3), so neither is used.
+                axis = s.add_line_2d(p[0], p[1], wp)
                 self._track(fid, s.equal, arc1, arc2, wp)
-                self._track(fid, s.coincident, p[0], d1, wp)
-                self._track(fid, s.coincident, p[1], d2, wp)
-                self._track(fid, s.perpendicular, lines[0], d1, wp)
-                self._track(fid, s.perpendicular, lines[0], d2, wp)
+                for centre, end in ((0, 2), (0, 3), (1, 4), (1, 5)):
+                    self._track(fid, s.perpendicular, s.add_line_2d(p[centre], p[end], wp), axis, wp)
                 self.points[fid], self.lines[fid] = p, lines
                 self.circle[fid] = arc1
                 self.extra[fid] = {"arcs": [arc1, arc2]}
             elif kind == "Polygon" and feat.control_points is not None and len(feat.control_points) >= 4:
                 uv = [self.uv(c) for c in np.asarray(feat.control_points, dtype=float)]
-                p = [s.add_point_2d(*c, wp) for c in uv]
+                regular = bool(getattr(feat, "regular", True))
+                # unlocked (its guide circle deleted): the vertices move freely; the centre is only a marker
+                p = [s.add_point_2d(*uv[0], wp) if regular else self._fixed_point(*uv[0])]
+                p += [s.add_point_2d(*c, wp) for c in uv[1:]]
                 centre, verts = p[0], p[1:]
-                radius = float(np.hypot(uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]))
-                dist = s.add_distance(radius, wp)
-                ring = s.add_circle(self.normal(), centre, dist, wp)
                 lines = [s.add_line_2d(verts[i], verts[(i + 1) % len(verts)], wp) for i in range(len(verts))]
-                for vertex in verts:
-                    self._track(fid, s.coincident, vertex, ring, wp)
-                for line in lines[1:]:
-                    self._track(fid, s.equal, lines[0], line, wp)
                 self.points[fid], self.lines[fid] = p, lines
-                self.extra[fid] = {"radius_entity": dist, "ring": ring}
+                self.extra[fid] = {"regular": regular}
+                guide = getattr(feat, "guide_id", "") or ""
+                if regular and guide and any(f.feature_id == guide and f.kind == "Circle" for f in self.features):
+                    self._polygon_guides.append((fid, guide))  # tied to the guide circle once it is built
+                elif regular:
+                    radius = float(np.hypot(uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]))
+                    dist = s.add_distance(radius, wp)
+                    ring = s.add_circle(self.normal(), centre, dist, wp)
+                    self._regular_polygon(fid, verts, lines, ring)
+                    self.extra[fid].update({"radius_entity": dist, "ring": ring})
             elif kind == "Circle" and len(pts) >= 4:
                 ring = np.asarray([self.uv(c) for c in pts[:-1]])
                 center = ring.mean(axis=0)
@@ -280,9 +286,26 @@ class _Builder:
                 self.kinds[fid] = "Rigid"
             self.uv_init[fid] = [tuple(map(float, c)) for c in uv]
             s.set_group(2)
+        for fid, guide in self._polygon_guides:  # a polygon's guide circle: its centre and vertices on it
+            ring = self.circle.get(guide)
+            if ring is None or guide not in self.points:
+                continue
+            self._involved = {fid, guide}
+            self._track(fid, s.coincident, self.points[fid][0], self.points[guide][0], wp)
+            self._regular_polygon(fid, self.points[fid][1:], self.lines[fid], ring)
+            self.extra[fid].update({"radius_entity": self.extra[guide]["radius_entity"], "ring": ring})
         self._add_dimensions()
         self._add_relations()
         return self
+
+    def _regular_polygon(self, fid: str, verts, lines, ring) -> None:
+        """Equilateral: every vertex on the circle, every side equal; dimensioned like the circle."""
+        s, wp = self.sys, self.wp
+        for vertex in verts:
+            self._track(fid, s.coincident, vertex, ring, wp)
+        for line in lines[1:]:
+            self._track(fid, s.equal, lines[0], line, wp)
+        self.circle[fid] = ring
 
     def _add_dimensions(self) -> None:
         s, wp = self.sys, self.wp
@@ -329,6 +352,8 @@ class _Builder:
                 elif kind == "Distance" and len(dim.target_ids) == 2 and dim.point_refs:
                     a, b = self._dim_point(dim, 0), self._dim_point(dim, 1)
                     if a is not None and b is not None:
+                        if getattr(dim, "condition", "") in ("min", "max"):
+                            a, b = self._round_side_point(dim, 0, a, b), self._round_side_point(dim, 1, b, a)
                         self._track(dim.dim_id, s.distance, a, b, dim.value, wp)
                 elif kind == "Distance" and len(dim.target_ids) == 2:
                     other = self.points.get(dim.target_ids[0]) if dim.target_ids[1] == fid else self.points.get(dim.target_ids[1])
@@ -337,17 +362,39 @@ class _Builder:
                 elif kind == "Angle" and len(dim.target_ids) == 2:
                     a, b = (self.lines.get(t, [None])[0] for t in dim.target_ids)
                     if a is not None and b is not None:
-                        self._track(dim.dim_id, s.angle, a, b, float(dim.value), wp)
+                        value = float(dim.value)
+                        if getattr(dim, "condition", "") == "supplement":
+                            value = 180.0 - value  # the other quadrant was dimensioned
+                        self._angle(dim.dim_id, a, b, value)
+                elif kind == "LineAngle" and fid in self.lines:
+                    # v8 Block 2: a single line's angle to the sketch horizontal
+                    ref = s.add_line_2d(self._fixed_point(0.0, 0.0), self._fixed_point(1.0, 0.0), wp)
+                    self._angle(dim.dim_id, self.lines[fid][0], ref, float(dim.value))
+                elif kind == "ArcAngle" and fid in self.circle and len(pts) >= 3:
+                    spoke_a, spoke_b = s.add_line_2d(pts[0], pts[1], wp), s.add_line_2d(pts[0], pts[2], wp)
+                    value = float(dim.value) % 360.0
+                    self._angle(dim.dim_id, spoke_a, spoke_b, value if value <= 180.0 else 360.0 - value)
+                elif kind == "ArcLength" and fid in self.circle and len(pts) >= 3:
+                    ref = s.add_line_2d(self._fixed_point(0.0, 0.0), self._fixed_point(float(dim.value), 0.0), wp)
+                    self._track(dim.dim_id, s.equal, ref, self.circle[fid], wp)
+                elif kind == "SlotWidth" and fid in self.circle:
+                    self._track(dim.dim_id, s.diameter, self.circle[fid], float(dim.value))  # the end arc
                 elif kind == "Radius" and fid in self.circle:
                     self._track(dim.dim_id, s.diameter, self.circle[fid], 2.0 * float(dim.value))
                 elif kind == "PointLine" and len(dim.target_ids) == 2:
                     point = self._dim_point(dim, 0)
                     line = self.lines.get(dim.target_ids[1], [None])[0]
+                    if point is not None and line is not None and getattr(dim, "condition", "") in ("min", "max"):
+                        point = self._round_side_to_line(dim, point, line)
                     if point is not None and line is not None:
                         self._track(dim.dim_id, s.distance, point, line, float(dim.value), wp)
                 elif kind in ("HDistance", "VDistance") and len(dim.target_ids) == 2:
                     a, b = self._dim_point(dim, 0), self._dim_point(dim, 1)
                     only_fixed = bool(self.fixed_ids) and self._involved <= self.fixed_ids
+                    if a is not None and b is not None and not only_fixed and getattr(dim, "condition", "") in ("min", "max"):
+                        horizontal = kind == "HDistance"
+                        a, b = (self._round_axis_point(dim, 0, a, b, horizontal),
+                                self._round_axis_point(dim, 1, b, a, horizontal))
                     if a is not None and b is not None and not only_fixed:
                         ua, va = s.params(a.params)
                         ub, vb = s.params(b.params)
@@ -380,6 +427,95 @@ class _Builder:
             spoke = self.sys.add_line_2d(centre, best[1], self.wp)
             return self.lines[line_id][0], spoke
         return None
+
+    def _angle(self, owner: str, a, b, value: float) -> None:
+        """Angle between two lines; 0 / 180 become parallel and 90 perpendicular (the angle constraint is
+        singular there)."""
+        folded = float(value) % 180.0
+        if folded < 1e-6 or 180.0 - folded < 1e-6:
+            self._track(owner, self.sys.parallel, a, b, self.wp)
+        elif abs(float(value) - 90.0) < 1e-6:
+            self._track(owner, self.sys.perpendicular, a, b, self.wp)
+        else:
+            self._track(owner, self.sys.angle, a, b, float(value), self.wp)
+
+    def _on_round(self, owner: str, fid: str, centre, point) -> None:
+        """Keep ``point`` on the circle / arc ``fid`` (an arc: as far from the centre as its start)."""
+        s, wp = self.sys, self.wp
+        if self.kinds.get(fid) == "Circle":
+            self._track(owner, s.coincident, point, self.circle[fid], wp)
+        else:
+            self._track(owner, s.equal, s.add_line_2d(centre, point, wp), s.add_line_2d(centre, self.points[fid][1], wp), wp)
+
+    def _radius_now(self, fid: str) -> float:
+        feat = next((f for f in self.features if f.feature_id == fid), None)
+        if feat is None:
+            return 0.0
+        from basicam.sketch_dimensions import feature_radius
+
+        return float(feature_radius(feat) or 0.0)
+
+    def _round_side_point(self, dim, index: int, centre, other):
+        """v8 Block 2 (Shift): the min / max point of a circle or arc target, on the line joining the two
+        measured points; any other target keeps its point."""
+        fid = dim.target_ids[index]
+        ref = dim.point_refs[index] if index < len(dim.point_refs) else 0
+        if self.kinds.get(fid) not in ("Circle", "Curve") or fid not in self.circle or ref != 0:
+            return centre
+        s, wp = self.sys, self.wp
+        cu, cv = s.params(centre.params)
+        ou, ov = s.params(other.params)
+        d = np.array([ou - cu, ov - cv], dtype=float)
+        length = float(np.linalg.norm(d)) or 1.0
+        sign = 1.0 if dim.condition == "min" else -1.0
+        r = self._radius_now(fid)
+        point = s.add_point_2d(cu + sign * d[0] / length * r, cv + sign * d[1] / length * r, wp)
+        self._on_round(dim.dim_id, fid, centre, point)
+        self._track(dim.dim_id, s.coincident, point, s.add_line_2d(centre, other, wp), wp)
+        return point
+
+    def _round_axis_point(self, dim, index: int, centre, other, horizontal: bool):
+        """Shift with a horizontal / vertical distance: the circle point level with its centre (H) or
+        above / below it (V), on the side toward (min) or away from (max) the other point."""
+        fid = dim.target_ids[index]
+        ref = dim.point_refs[index] if index < len(dim.point_refs) else 0
+        if self.kinds.get(fid) not in ("Circle", "Curve") or fid not in self.circle or ref != 0:
+            return centre
+        s, wp = self.sys, self.wp
+        cu, cv = s.params(centre.params)
+        ou, ov = s.params(other.params)
+        axis = 0 if horizontal else 1
+        toward = 1.0 if ((ou - cu) if horizontal else (ov - cv)) >= 0 else -1.0
+        sign = toward * (1.0 if dim.condition == "min" else -1.0)
+        r = self._radius_now(fid)
+        point = s.add_point_2d(cu + (sign * r if axis == 0 else 0.0), cv + (sign * r if axis == 1 else 0.0), wp)
+        self._on_round(dim.dim_id, fid, centre, point)
+        spoke = s.add_line_2d(centre, point, wp)
+        self._track(dim.dim_id, s.horizontal if horizontal else s.vertical, spoke, wp)
+        return point
+
+    def _round_side_to_line(self, dim, centre, line):
+        """Shift on a circle / arc and a line: the circle point nearest (min) or farthest (max) the line."""
+        fid = dim.target_ids[0]
+        if self.kinds.get(fid) not in ("Circle", "Curve") or fid not in self.circle:
+            return centre
+        s, wp = self.sys, self.wp
+        line_feat = next((f for f in self.features if f.feature_id == dim.target_ids[1]), None)
+        cu, cv = s.params(centre.params)
+        if line_feat is None:
+            return centre
+        a, b = (np.asarray(self.uv(line_feat.points[i]), dtype=float) for i in (0, -1))
+        ab = b - a
+        t = float(np.dot(np.array([cu, cv]) - a, ab) / max(float(np.dot(ab, ab)), 1e-12))
+        foot = a + ab * t
+        d = foot - np.array([cu, cv])
+        length = float(np.linalg.norm(d)) or 1.0
+        sign = 1.0 if dim.condition == "min" else -1.0
+        r = self._radius_now(fid)
+        point = s.add_point_2d(cu + sign * d[0] / length * r, cv + sign * d[1] / length * r, wp)
+        self._on_round(dim.dim_id, fid, centre, point)
+        self._track(dim.dim_id, s.perpendicular, s.add_line_2d(centre, point, wp), line, wp)
+        return point
 
     def _dim_point(self, dim, index: int):
         if index >= len(dim.target_ids):
@@ -515,6 +651,7 @@ class SketchSolver:
         relations: Iterable[Relation] = (),
         apply: bool = True,
         dragged: tuple[str, int, tuple[float, float]] | None = None,
+        hold: Iterable[tuple[str, int]] = (),
     ) -> SolveResult:
         """Solve one sketch. ``dragged`` = (entity id, point index, (u, v) on the sketch plane):
         drag to explore (spec B8) - the point is held at the cursor where the sketch allows it,
@@ -527,6 +664,8 @@ class SketchSolver:
         builder = _Builder(features, relations, plane).build()
         if dragged is not None:
             builder = self._drag_builder(features, relations, plane, dragged) or builder
+        elif hold:
+            builder = self._hold_builder(features, relations, plane, list(hold)) or builder
         flag, dof, conflicts = _solve_system(builder)
         if flag != ResultFlag.OKAY:
             names = ", ".join(conflicts) or "constraints"
@@ -534,8 +673,9 @@ class SketchSolver:
             return SolveResult(STATE_ERROR, dof, [], conflicts, message)
         if apply:
             _write_back(builder, features)
-        free = self._free_entities(features, relations, dof) if dof > 0 else []
-        return SolveResult(STATE_UNDERDEFINED if dof > 0 else STATE_DEFINED, dof, free, [], "")
+        entity_dof: dict = {}
+        free = self._free_entities(features, relations, dof, entity_dof) if dof > 0 else []
+        return SolveResult(STATE_UNDERDEFINED if dof > 0 else STATE_DEFINED, dof, free, [], "", entity_dof)
 
     @staticmethod
     def _drag_builder(features, relations, plane, dragged) -> "_Builder | None":
@@ -564,7 +704,32 @@ class SketchSolver:
                 return final
         return None
 
-    def _free_entities(self, features, relations, dof: int) -> list[str]:
+    @staticmethod
+    def _hold_builder(features, relations, plane, hold) -> "_Builder | None":
+        """v8 Block 2 Reverse direction: keep the held points where they are when a value changes (the
+        other side moves); the real solve then starts from that result. None if they cannot stay."""
+        builder = _Builder(features, relations, plane).build()
+        for fid, index in hold:
+            point = builder._point((fid, index))
+            if point is None:
+                return None
+            builder._involved = {fid}
+            builder._track(f"hold_{fid}", builder.sys.dragged, point, builder.wp)
+        flag, _dof, _conflicts = _solve_system(builder)
+        if flag != ResultFlag.OKAY:
+            return None
+        final = _Builder(features, relations, plane).build()
+        for entity_id, solver_points in builder.points.items():
+            for source, target in zip(solver_points, final.points.get(entity_id, [])):
+                final.sys.set_params(target.params, builder.sys.params(source.params))
+        for entity_id, extra in builder.extra.items():
+            radius = extra.get("radius_entity") if isinstance(extra, dict) else None
+            target = final.extra.get(entity_id, {}).get("radius_entity") if isinstance(final.extra.get(entity_id), dict) else None
+            if radius is not None and target is not None:
+                final.sys.set_params(target.params, builder.sys.params(radius.params))
+        return final
+
+    def _free_entities(self, features, relations, dof: int, entity_dof: dict | None = None) -> list[str]:
         """An entity is free when fixing all its points still removes degrees of freedom."""
         free = []
         plane = plane_for(features)
@@ -574,7 +739,70 @@ class SketchSolver:
             flag, probe_dof, _ = _solve_system(builder)
             if flag == ResultFlag.OKAY and probe_dof < dof:
                 free.append(feat.feature_id)
+                if entity_dof is not None:
+                    entity_dof[feat.feature_id] = int(dof - probe_dof)
         return free
+
+
+def free_motions(features: list[ParametricSketchFeature], relations, fid: str) -> list[str]:
+    """v8 Block 4: which simple motions of entity ``fid`` its sketch still allows (position X / Y,
+    length, angle, size), found by trying each one with the entity held at the moved place."""
+    group = [copy.deepcopy(f) for f in features]
+    target = next((f for f in group if f.feature_id == fid), None)
+    if target is None:
+        return []
+    plane = plane_for(group)
+    pts = np.asarray(target.points, dtype=float)
+    span = float(np.ptp(np.asarray([plane.world_to_uv(p) for p in pts]), axis=0).max()) if len(pts) > 1 else 1.0
+    step = max(span, 1.0) * 0.02
+    refs = reference_points(target)
+    count = len(refs)
+
+    def moved(transform) -> bool:
+        trial = [copy.deepcopy(f) for f in features]
+        feat = next(f for f in trial if f.feature_id == fid)
+        feat.points = np.asarray([transform(np.asarray(p, dtype=float)) for p in feat.points], dtype=float)
+        if getattr(feat, "control_points", None) is not None:
+            feat.control_points = np.asarray([transform(np.asarray(p, dtype=float)) for p in feat.control_points], dtype=float)
+        wanted = [np.asarray(plane.world_to_uv(r), dtype=float) for r in reference_points(feat)]
+        result = SketchSolver().solve(trial, relations, hold=[(fid, i) for i in range(count)])
+        if result.state == STATE_ERROR:
+            return False
+        got = [np.asarray(plane.world_to_uv(r), dtype=float) for r in reference_points(feat)]
+        return len(got) == len(wanted) and all(float(np.linalg.norm(a - b)) < step * 1e-3 for a, b in zip(got, wanted))
+
+    u_axis, v_axis = np.asarray(plane.u_axis, dtype=float), np.asarray(plane.v_axis, dtype=float)
+    motions = []
+    if moved(lambda p: p + u_axis * step):
+        motions.append("position X")
+    if moved(lambda p: p + v_axis * step):
+        motions.append("position Y")
+    if target.kind in ("Line", "Construction line") and len(pts) >= 2:
+        a, b = pts[0], pts[-1]
+        d = b - a
+        length = float(np.linalg.norm(d)) or 1.0
+
+        def stretch(p):
+            return a + (p - a) * (1.0 + step / length)
+
+        if moved(stretch):
+            motions.append("length")
+        angle = step / length
+        ua, va = plane.world_to_uv(a)
+
+        def turn(p):
+            u, v = plane.world_to_uv(p)
+            du, dv = u - ua, v - va
+            return np.asarray(plane.uv_to_world(ua + du * np.cos(angle) - dv * np.sin(angle),
+                                                va + du * np.sin(angle) + dv * np.cos(angle)), dtype=float)
+
+        if moved(turn):
+            motions.append("angle")
+    elif target.kind in ("Circle", "Curve", "Slot", "Polygon", "Rectangle") and refs:
+        centre = np.asarray(refs[0], dtype=float) if target.kind != "Rectangle" else np.mean(np.asarray(refs), axis=0)
+        if moved(lambda p: centre + (p - centre) * (1.0 + step / max(span, 1.0))):
+            motions.append("size")
+    return motions
 
 
 def _write_back(builder: _Builder, features: list[ParametricSketchFeature]) -> None:
@@ -600,12 +828,24 @@ def _write_back(builder: _Builder, features: list[ParametricSketchFeature]) -> N
         elif kind == "Rectangle":
             feat.points = np.asarray(world + [world[0]], dtype=float)
         elif kind == "Slot":
-            _pts, outline = slot_outline_uv(uv[0], uv[1], uv[2])
+            from basicam.sketch_workflow import slot_is_square
+
+            square = slot_is_square(feat)
+            if square:  # v8 Block 3: a driving corner radius dimension sets the corners (at most half the width)
+                half = float(np.hypot(uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]))
+                for dim in feat.dimensions:
+                    if dim.kind == "CornerRadius" and dim.driving:
+                        feat.corner_radius = float(dim.value)
+                feat.corner_radius = min(max(float(getattr(feat, "corner_radius", 0.0)), 0.0), half)
+            _pts, outline = slot_outline_uv(uv[0], uv[1], uv[2], style="square" if square else "round",
+                                            corner_radius=float(getattr(feat, "corner_radius", 0.0)))
             feat.control_points = np.asarray(world[:3], dtype=float)
             feat.points = np.asarray([plane.uv_to_world(u, v) for u, v in outline], dtype=float)
         elif kind == "Polygon":
+            if not getattr(feat, "regular", True):  # unlocked: the centre marker stays at the vertices' middle
+                world = [np.mean(np.asarray(world[1:], dtype=float), axis=0)] + list(world[1:])
             feat.control_points = np.asarray(world, dtype=float)
-            feat.points = np.asarray(world[1:] + [world[1]], dtype=float)
+            feat.points = np.asarray(list(world[1:]) + [world[1]], dtype=float)
         elif kind == "Circle":
             radius = float(s.params(builder.extra[fid]["radius_entity"].params)[0])
             cu, cv = uv[0]
@@ -713,8 +953,11 @@ def _owner(feat: ParametricSketchFeature) -> str:
     return feat.owner_sketch_id or f"_solo_{feat.feature_id}"
 
 
-def solve_all(manager: SketchWorkflowManager, store: LastGoodStateStore | None = None) -> dict[str, SolveResult]:
-    """Re-solve every sketch and set each entity's state, colour flags and messages."""
+def solve_all(manager: SketchWorkflowManager, store: LastGoodStateStore | None = None,
+              hold: Iterable[tuple[str, int]] = ()) -> dict[str, SolveResult]:
+    """Re-solve every sketch and set each entity's state, colour flags and messages. ``hold`` = points
+    that stay put while a dimension value changes (Reverse direction)."""
+    hold = list(hold)
     solver = SketchSolver()
     rels = relations_of(manager)
     known = {f.feature_id for f in manager.features}
@@ -741,7 +984,7 @@ def solve_all(manager: SketchWorkflowManager, store: LastGoodStateStore | None =
                 message = "Reference to a deleted entity"
             result = SolveResult(STATE_ERROR, 0, [], [r.rel_id for r in missing], message)
         else:
-            result = solver.solve(feats, sketch_rels)
+            result = solver.solve(feats, sketch_rels, hold=[h for h in hold if h[0] in ids])
             if result.state == STATE_ERROR:
                 # This solver reports redundant constraints as inconsistent: an automatic
                 # (inferred) relation made redundant by a later one is dropped, as SolidWorks would.
@@ -842,6 +1085,11 @@ def delete_entities(manager: SketchWorkflowManager, entity_ids: Iterable[str]) -
                 broken.append(dep)
     manager.features = [f for f in manager.features if f.feature_id not in doomed]
     manager.relations = [r for r in relations_of(manager) if not set(r.entity_ids()) & doomed]
+    for feat in manager.features:  # a polygon whose guide circle is deleted is unlocked (points drag freely)
+        if feat.kind == "Polygon" and getattr(feat, "guide_id", "") in doomed:
+            feat.guide_id = ""
+            feat.regular = False
+            feat.dimensions = [d for d in feat.dimensions if d.kind not in ("Diameter", "Radius")]
     for feat in manager.features:
         if feat.feature_id in broken:
             feat.broken_reason = "Lost a reference to a deleted entity"

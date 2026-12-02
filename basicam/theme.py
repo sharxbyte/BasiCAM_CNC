@@ -43,6 +43,8 @@ TOKENS: dict[str, str] = {
     "warning": "#f2c94c",
     "error": "#ff4d4d",
     "keepout": "#ff4d4d",  # jaws, chuck faces, clamps: no-go geometry (red by request)
+    "fixture": "#f2c94c",  # v8 Block 7: fixtures, drawn transparent yellow
+    "machine_table": "#6b7378",  # v8 Block 7: the machine table (neutral)
     "kill": "#d62828",  # the KILL button: the same red in every palette (v4 Block 3)
     # sketch states
     "sketch_defined": "#e4e9e5",
@@ -112,6 +114,8 @@ LIGHT_TOKENS: dict[str, str] = {
     "warning": "#a87b00",
     "error": "#d63333",
     "keepout": "#d63333",
+    "fixture": "#d4a500",
+    "machine_table": "#9aa2a7",
     "kill": "#ff1a1a",  # brighter on the light background
     "sketch_defined": "#1c2422",
     "sketch_underdefined": "#a87b00",
@@ -172,6 +176,7 @@ COLORBLIND_TOKENS: dict[str, str] = {
     "warning": "#F0E442",
     "error": "#D55E00",
     "keepout": "#D55E00",
+    "fixture": "#F0E442",
     "sketch_underdefined": "#F0E442",
     "accent": "#F0E442",
     "accent_text": "#F0E442",

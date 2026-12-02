@@ -25,6 +25,8 @@ class NewEntity:
     variant: str = ""
     control_points: np.ndarray | None = None
     dimensions: list[SketchDimension] = field(default_factory=list)
+    regular: bool = True
+    guide_id: str = ""
 
 
 @dataclass
@@ -419,16 +421,41 @@ def _merge_collinear(segs: list, tol: float = 1e-6) -> list:
 
 
 # ---------------------------------------------------------------- move / copy
-def move_copy(features: list, delta_world, copy: bool) -> EditResult:
+def move_copy(features: list, delta_world, copy: bool, all_features: list | None = None) -> EditResult:
     delta = np.asarray(delta_world, dtype=float)
     result = EditResult()
+    known = list(all_features or features)
+    guides = {feat.feature_id: feat for feat in known if feat.kind == "Circle"}
+    indexes: dict[str, int] = {}
     for feat in features:
         pts = np.asarray(feat.points, dtype=float) + delta
         if copy:
             control = None if feat.control_points is None else np.asarray(feat.control_points) + delta
-            result.add.append(NewEntity(feat.kind, pts, feat.construction, feat.variant, control))
+            indexes[feat.feature_id] = len(result.add)
+            result.add.append(NewEntity(
+                feat.kind, pts, feat.construction, feat.variant, control,
+                regular=bool(getattr(feat, "regular", True)),
+            ))
         else:
             result.replace[feat.feature_id] = pts
+            if feat.kind == "Polygon" and getattr(feat, "regular", True):
+                guide = guides.get(getattr(feat, "guide_id", ""))
+                if guide is not None:
+                    result.replace[guide.feature_id] = np.asarray(guide.points, dtype=float) + delta
+    if copy:
+        for feat in features:
+            if feat.kind != "Polygon" or not getattr(feat, "regular", True):
+                continue
+            guide_id = getattr(feat, "guide_id", "")
+            guide = guides.get(guide_id)
+            if guide is None:
+                continue
+            if guide_id not in indexes:
+                indexes[guide_id] = len(result.add)
+                result.add.append(NewEntity(
+                    "Circle", np.asarray(guide.points, dtype=float) + delta, True, "Polygon guide",
+                ))
+            result.add[indexes[feat.feature_id]].guide_id = f"new:{indexes[guide_id]}"
     return result
 
 

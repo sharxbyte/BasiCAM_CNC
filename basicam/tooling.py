@@ -35,6 +35,32 @@ STRAIGHT_FLUTE_TYPES = frozenset({"Reamer", "Countersink", "V-bit", "Chamfer mil
                                   "Fly cutter"})
 DEFAULT_HELIX = {"Tap": 35.0}  # a spiral-flute tap; types not listed: 30° unless straight-fluted
 LEGACY_TYPES = {"Groove cutter": "T-slot cutter"}
+# v8 Block 5: defaults that were replaced by catalogue proportions (updated only if untouched)
+OLD_DEFAULTS = {
+    "12 mm dovetail": ({"diameter_mm": 12.0, "cutting_length_mm": 6.0, "flute_length_mm": 18.0, "shank_diameter_mm": 8.0,
+                        "neck_diameter_mm": 0.0},
+                       {"cutting_length_mm": 4.0, "flute_length_mm": 10.0, "shank_diameter_mm": 12.0, "flute_count": 6}),
+}
+COUNT_LABELS = {"Fly cutter": "Inserts", "T-slot cutter": "Teeth", "Dovetail cutter": "Teeth"}
+
+
+def count_label(tool_type: str) -> str:
+    """What the count field is called for this tool type (v8 Block 5)."""
+    return COUNT_LABELS.get(tool_type, "Flutes")
+
+
+def update_old_defaults(tool) -> bool:
+    """A tool still carrying a replaced default gets the catalogue values; returns True if changed."""
+    entry = OLD_DEFAULTS.get(tool.name)
+    if entry is None:
+        return False
+    old, new = entry
+    if any(abs(float(getattr(tool, k)) - v) > 1e-9 for k, v in old.items()):
+        return False  # the owner changed it: keep it
+    for key, value in new.items():
+        setattr(tool, key, value)
+    tool.profile_points = default_profile(tool) if tool.profile_mode != "custom" else tool.profile_points
+    return True
 
 
 def default_helix(tool_type: str) -> float:
@@ -59,6 +85,7 @@ class ToolDefinition:
     corner_radius_mm: float = 0.0  # bull nose end mills (0 = sharp corner)
     holder_diameter_mm: float = 0.0  # tool holder / collet nut: part of the collision envelope
     holder_length_mm: float = 0.0
+    holder: str = ""  # v8 Block 6: the holder / collet it sits in (from the machine's Tool holding)
     # lathe tools (v2 Block 21); lathe_kind "" = a milling tool
     lathe_kind: str = ""  # "turning", "boring", "grooving", "parting", "threading", "drill"
     insert_shape: str = "C"  # C D V W T R S
@@ -196,7 +223,8 @@ def default_profile(tool: ToolDefinition) -> list[tuple[float, float]]:
     if kind in {"T-slot cutter", "Fly cutter"}:
         # the cutting length is the head thickness; a neck joins the head to the shank
         head = cut
-        neck_r = float(tool.neck_diameter_mm) / 2.0 or min(max(tool.shank_diameter_mm / 2.0, 0.05), radius * 0.35)
+        # v8 Block 5: a catalogue T-slot neck is about 0.42 x the head diameter, never under half the shank
+        neck_r = float(tool.neck_diameter_mm) / 2.0 or min(max(radius * 0.42, tool.shank_diameter_mm / 4.0), radius * 0.9)
         if kind == "Fly cutter":
             neck_r = max(tool.shank_diameter_mm / 2.0, 0.05)
         pts += [(0.0, 0.0), (radius, 0.0), (radius, head), (min(neck_r, radius), head)]
@@ -209,7 +237,9 @@ def default_profile(tool: ToolDefinition) -> list[tuple[float, float]]:
         side = math.radians(min(max(tool.included_angle_deg, 30.0), 89.0))
         top = max(radius - cut / math.tan(side), 0.05)
         pts += [(0.0, 0.0), (radius, 0.0), (top, cut)]
-        neck_r = min(float(tool.neck_diameter_mm) / 2.0 or top, radius)  # neck joins the head to the shank
+        # v8 Block 5: neck about 90 % of the head's top diameter, never thinner than half the shank
+        generated = min(max(0.9 * top, tool.shank_diameter_mm / 4.0), top)
+        neck_r = min(float(tool.neck_diameter_mm) / 2.0 or generated, radius)
         if abs(neck_r - top) > 1e-9:
             pts.append((neck_r, cut))
         if flute > cut:
@@ -264,6 +294,11 @@ def validate_tool(tool: ToolDefinition) -> list[str]:
         problems.append("The corner radius cannot be more than half the cutting diameter.")
     if tool.shank_diameter_mm <= 0:
         problems.append("The shank diameter must be more than 0.")
+    if tool.tool_type == "Dovetail cutter" and tool.neck_diameter_mm > 0:
+        side = math.radians(min(max(tool.included_angle_deg, 30.0), 89.0))
+        top = max(tool.diameter_mm - 2.0 * tool.cutting_length_mm / math.tan(side), 0.1)
+        if tool.neck_diameter_mm < 0.5 * top:
+            problems.append("This dovetail neck is thinner than half the head's top: catalogue necks are about 90 %.")
     return problems
 
 
@@ -383,49 +418,65 @@ def _revolve_profile(tool: ToolDefinition, resolution: int = 48) -> pv.PolyData:
     return pv.PolyData(np.asarray(points), np.asarray(faces, dtype=np.int64))
 
 
-def default_tool_inventory() -> list[ToolDefinition]:
-    specs = [
-        ("6 mm end mill", "End mill", 6, 0, 90, 4, 60, 20, 6, 18),
-        ("6 mm ball end", "Ball end mill", 6, 0, 90, 2, 60, 18, 6, 18),
-        ("6 mm drill", "Drill", 6, 0, 118, 2, 75, 35, 6, 32),
-        ("M6 spiral tap", "Tap", 6, 4.8, 118, 3, 70, 24, 6, 20),
-        ("6 mm reamer", "Reamer", 6, 0, 90, 6, 70, 28, 6, 24),
-        ("12 mm countersink", "Countersink", 12, 3, 90, 3, 55, 12, 10, 10),
-        ("50 mm fly cutter", "Fly cutter", 50, 0, 90, 1, 80, 8, 12, 8),
-        ("6 mm spiral flute", "Spiral flute cutter", 6, 0, 90, 2, 65, 24, 6, 22),
-        ("6 mm router bit", "Router bit", 6, 0, 90, 2, 60, 20, 6, 18),
-        ("12 mm T-slot", "T-slot cutter", 12, 0, 90, 3, 60, 16, 8, 5),
-        ("12 mm dovetail", "Dovetail cutter", 12, 0, 60, 3, 60, 18, 8, 6),
-        ("60 degree V-bit", "V-bit", 12, 0, 60, 2, 55, 16, 8, 12),
-        ("90 degree chamfer", "Chamfer mill", 10, 0, 90, 3, 55, 14, 8, 10),
-    ]
-    return [
-        ToolDefinition(
-            name,
-            tool_type,
-            diameter,
-            tip_diameter,
-            angle,
-            flutes,
-            overall,
-            flute_length,
-            shank,
-            cutting_length,
-            helix_angle_deg=default_helix(tool_type),
-        )
-        for (
-            name,
-            tool_type,
-            diameter,
-            tip_diameter,
-            angle,
-            flutes,
-            overall,
-            flute_length,
-            shank,
-            cutting_length,
-        ) in specs
-    ]
+# v8 Block 6: default tools are named common catalogue tools (nominal catalogue dimensions); the set
+# offered is the part whose shanks the machine's holder clamps. Fields: name, type, diameter, tip diameter,
+# angle, flutes / teeth / inserts, overall length, flute length, shank, cutting length.
+COMMON_TOOLS = (
+    # --- small shanks (ER8 / ER11 class and up)
+    ('1/8" 2-flute end mill', "End mill", 3.175, 0, 90, 2, 38.1, 12.7, 3.175, 12.7),  # 1/8 x 1/2 LOC x 1-1/2 OAL (Kodiak / Harvey)
+    ('1/4" 3-flute end mill', "End mill", 6.35, 0, 90, 3, 63.5, 19.05, 6.35, 19.05),  # 1/4 x 3/4 x 2-1/2 (Kodiak 3-flute)
+    ("3 mm end mill", "End mill", 3, 0, 90, 2, 57, 8, 6, 8),  # DIN 6527 K, 6 mm shank
+    ("6 mm end mill", "End mill", 6, 0, 90, 4, 57, 13, 6, 13),  # DIN 6527 K
+    ('1/8" ball end mill', "Ball end mill", 3.175, 0, 90, 2, 38.1, 9.525, 3.175, 9.525),  # 1/8 x 3/8 LOC (Harvey)
+    ("6 mm ball end", "Ball end mill", 6, 0, 90, 2, 57, 13, 6, 13),  # DIN 6527 K ball nose
+    ('1/8" drill', "Drill", 3.175, 0, 118, 2, 65.1, 41.3, 3.175, 41.3),  # ANSI jobber 1/8 (2-9/16 OAL)
+    ("6 mm drill", "Drill", 6, 0, 118, 2, 93, 57, 6, 57),  # DIN 338 jobber
+    ("M6 spiral tap", "Tap", 6, 4.8, 118, 3, 80, 17, 6, 13),  # DIN 371 M6 spiral flute
+    ("6 mm reamer", "Reamer", 6, 0, 90, 6, 93, 26, 6, 26),  # DIN 212 machine reamer H7
+    ("6.3 mm countersink", "Countersink", 6.3, 1.5, 90, 3, 45, 3, 5, 2.4),  # DIN 335 C 6.3, 5 mm shank
+    ('1" surfacing cutter', "Fly cutter", 25.4, 0, 90, 2, 50, 6, 6.35, 6),  # 1/4" shank spoilboard surfacing bit, 2 inserts
+    ("6 mm spiral flute", "Spiral flute cutter", 6, 0, 90, 2, 50, 22, 6, 22),  # 6 x 22 x 50 up-cut (Onsrud / Amana)
+    ('1/4" router bit', "Router bit", 6.35, 0, 90, 2, 57.15, 19.05, 6.35, 19.05),  # 1/4 straight, 3/4 CL, 2-1/4 OAL (Whiteside)
+    ("10.5 mm Woodruff cutter", "T-slot cutter", 10.5, 0, 90, 8, 50, 10, 6, 2),  # DIN 850 10.5 x 2, 6 mm shank
+    ("10 mm dovetail", "Dovetail cutter", 10, 0, 60, 6, 45, 8, 6, 2.5),  # DIN 1833 A style 10 x 2.5, 60 degrees
+    ('1/2" 60 degree V-bit', "V-bit", 12.7, 0, 60, 2, 50.8, 11, 6.35, 11),  # 1/2 dia 60 degree V-groove, 1/4 shank
+    ('1/4" 90 degree chamfer', "Chamfer mill", 6.35, 0, 90, 3, 50.8, 6, 6.35, 3.175),  # 1/4 x 90 degree chamfer (Harvey)
+    # --- larger shanks (ER16 / ER20 / ER25 / ER32 / ER40)
+    ("10 mm end mill", "End mill", 10, 0, 90, 4, 72, 22, 10, 22),  # DIN 6527 K
+    ("12 mm end mill", "End mill", 12, 0, 90, 4, 83, 26, 12, 26),  # DIN 6527 K
+    ("16 mm end mill", "End mill", 16, 0, 90, 4, 92, 32, 16, 32),  # DIN 6527 K
+    ("20 mm end mill", "End mill", 20, 0, 90, 4, 104, 38, 20, 38),  # DIN 6527 K
+    ("12 mm drill", "Drill", 12, 0, 118, 2, 151, 101, 12, 101),  # DIN 338 jobber
+    ("M10 spiral tap", "Tap", 10, 8.2, 118, 3, 90, 24, 10, 20),  # DIN 371 M10
+    ("12 mm countersink", "Countersink", 12, 3, 90, 3, 55, 12, 10, 10),  # DIN 335 C 12.4 class, 10 mm shank
+    ("50 mm fly cutter", "Fly cutter", 50, 0, 90, 1, 80, 8, 12, 8),  # 50 mm single-insert fly cutter, 12 mm shank
+    ("12 mm T-slot", "T-slot cutter", 12, 0, 90, 3, 60, 16, 8, 5),  # DIN 851 style 12 x 5, 8 mm shank
+    ("12 mm dovetail", "Dovetail cutter", 12, 0, 60, 6, 60, 10, 12, 4),  # 12 mm 60 degree (Harvey / Sandvik proportions)
+    ("60 degree V-bit", "V-bit", 12, 0, 60, 2, 55, 16, 8, 12),  # 12 mm 60 degree engraving / V-groove, 8 mm shank
+    ("90 degree chamfer", "Chamfer mill", 10, 0, 90, 3, 55, 14, 8, 10),  # 10 mm 90 degree chamfer, 8 mm shank
+)
+
+
+def default_tool_inventory(holding: dict | None = None) -> list[ToolDefinition]:
+    """The common catalogue tools whose shanks the machine's holder clamps (v8 Block 6). No holding set: no
+    default tools (the owner defines the holder in Machine setup, which offers its set). Each tool notes its
+    holder and takes its envelope (nut size)."""
+    from basicam.tool_holding import holder_for_shank
+
+    if not holding:
+        return []
+    tools = []
+    for name, tool_type, diameter, tip, angle, flutes, overall, flute_length, shank, cutting in COMMON_TOOLS:
+        holder = holder_for_shank(holding, shank)
+        if holder is None:
+            continue
+        tool = ToolDefinition(name, tool_type, diameter, tip, angle, flutes, overall, flute_length, shank, cutting,
+                              helix_angle_deg=default_helix(tool_type))
+        tool.holder = holder.label
+        tool.holder_diameter_mm = holder.nut_diameter_mm
+        tool.holder_length_mm = holder.nut_length_mm
+        tools.append(tool)
+    return tools
 
 
 # Old "Tools & Speeds" list kinds -> inventory tool types (v3 Block 3 migration).
@@ -539,11 +590,11 @@ def tool_preview_mesh(tool: ToolDefinition, angular_steps: int = 144) -> pv.Poly
 
 
 def fly_cutter_inserts(tool: ToolDefinition) -> pv.PolyData:
-    """One or two inserts at the rim of a fly cutter (zone: cutting)."""
+    """The chosen number of inserts (1-8), evenly spaced at the rim of a fly cutter (zone: cutting)."""
     radius = max(tool.diameter_mm / 2.0, 0.05)
     head = max(float(tool.cutting_length_mm), 0.5)
     size = max(tool.diameter_mm * 0.08, 2.0)
-    count = 2 if int(tool.flute_count) >= 2 else 1
+    count = min(max(int(tool.flute_count), 1), 8)  # v8 Block 5: the chosen number of inserts
     meshes = []
     for i in range(count):
         box = pv.Box(bounds=(radius - size, radius + size * 0.15, -size / 2, size / 2, -size * 0.1, min(head, size * 1.2)))

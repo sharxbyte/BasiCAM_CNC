@@ -507,6 +507,18 @@ class MotionGuard:
             hi = (px + dx / 2 + off[0], py + dy / 2 + off[1], pz + dz + off[2])
             kind = "keepout" if getattr(fixture, "keep_out", False) else "fixture"
             out.append(Obstacle(fixture.name, lo, hi, kind))
+        # v8 Block 7: the machine table (its top a hard floor, slot walls with it) and the clamps placed on it,
+        # in machine coordinates: keep-out bodies nothing may override
+        from basicam.machine_table import TableSpec, table_obstacle_boxes
+
+        machine = self.machine()
+        spec = TableSpec.from_dict(getattr(machine, "table", {}) or {}) if machine is not None else None
+        for name, lo, hi in table_obstacle_boxes(spec):
+            out.append(Obstacle(name, tuple(lo), tuple(hi), "keepout"))
+        direction = spec.slot_direction if spec is not None else "X"
+        for clamp in getattr(self.window, "table_clamps", []) or []:
+            x0, x1, y0, y1, z0, z1 = clamp.box(direction)
+            out.append(Obstacle(clamp.name, (x0, y0, z0), (x1, y1, z1), "keepout"))
         return out
 
     def start_state(self) -> GuardState:

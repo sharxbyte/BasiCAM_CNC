@@ -227,6 +227,8 @@ class MachineProfile:
     setup_done: bool = False  # v7 Block 6: Machine setup saved (asked on first connect until then)
     setup_never_ask: bool = False  # "don't ask again for this machine"
     motor_hold: bool = False  # v7 Block 7: the owner chose Keep motors powered ($1=255)
+    tool_holding: dict = field(default_factory=dict)  # v8 Block 6: {"system", "sizes", "custom"} (tool_holding.py)
+    table: dict = field(default_factory=dict)  # v8 Block 7: the optional table (machine_table.TableSpec); {} = none
 
     def rotary_device(self) -> RotaryDevice | None:
         if not self.rotary_devices:
@@ -569,6 +571,16 @@ class MachinesTab(QWidget):
         del_ko.clicked.connect(lambda: self.keep_out_table.removeRow(self.keep_out_table.currentRow()))
         ko_row.addWidget(add_ko)
         ko_row.addWidget(del_ko)
+        from basicam.tool_holding_ui import ToolHoldingEditor
+
+        self.holding_editor = ToolHoldingEditor()  # v8 Block 6
+        self.holding_editor.changed.connect(self._mark_dirty)
+        form.addRow(self.holding_editor)
+        from basicam.machine_table_ui import TableEditor
+
+        self.table_editor = TableEditor()  # v8 Block 7: optional
+        self.table_editor.changed.connect(self._mark_dirty)
+        form.addRow(self.table_editor)
         form.addRow(QLabel("Keep-out zones"))
         form.addRow(self.keep_out_table)
         form.addRow(ko_row)
@@ -792,6 +804,8 @@ class MachinesTab(QWidget):
         self.keep_out_table.setRowCount(0)
         for zone in m.keep_out_zones:
             self._add_keep_out_row(zone)
+        self.holding_editor.load(getattr(m, "tool_holding", {}) or {})
+        self.table_editor.load(getattr(m, "table", {}) or {})
 
     def current_machine(self) -> MachineProfile | None:
         index = self.list_widget.currentRow()
@@ -881,6 +895,8 @@ class MachinesTab(QWidget):
         m.tool_change_mode = self.tool_change.currentText()
         m.notes = self.notes.toPlainText()
         m.keep_out_zones = self._read_keep_outs()
+        m.tool_holding = self.holding_editor.holding()
+        m.table = self.table_editor.table()
         m.process = self.process.currentData() or "mill"
         m.layout = self.layout_combo.currentData() or "gantry3"
         m.axes = self._read_axes()

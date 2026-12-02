@@ -146,6 +146,8 @@ class SketchDimension:
     sig_figs: int = 4  # significant figures of the typed value
     point_refs: list[int] = field(default_factory=list)  # point index per target id (default 0)
     label_offset: list[float] = field(default_factory=list)  # (u, v) of the label from its anchor
+    condition: str = ""  # v8: "min" / "max" (circle side, Shift) or "supplement" (two-line angle quadrant)
+    hold: int = 0  # v8 Reverse direction: the target index that stays when the value changes
 
 
 @dataclass
@@ -177,6 +179,9 @@ class ParametricSketchFeature:
     # Defining points of composite entities (world xyz): Slot = [centre 1, centre 2, arc 1 start];
     # Polygon = [centre, vertex 0, ..., vertex n-1]. `points` stays the drawn outline.
     control_points: np.ndarray | None = None
+    corner_radius: float = 0.0  # v8 Block 3: a square-ended slot's corner radius (0 = sharp)
+    regular: bool = True  # polygons: equilateral, vertices on the guide circle (unlocked when it is deleted)
+    guide_id: str = ""  # polygons: the construction circle guiding the vertices
 
     @property
     def entity_id(self) -> str:
@@ -384,11 +389,21 @@ def sample_rectangle_points(p1: np.ndarray, p2: np.ndarray, plane: SketchPlane, 
     return np.asarray(corners, dtype=float)
 
 
-def slot_outline_uv(c1, c2, a1s, segments: int = 16) -> tuple[list, list]:
+SLOT_SQUARE = "Square"  # feature variant of a square-ended slot ("Straight" = round ends)
+
+
+def slot_is_square(feat) -> bool:
+    return str(getattr(feat, "variant", "") or "").startswith("Square")
+
+
+def slot_outline_uv(c1, c2, a1s, segments: int = 16, style: str = "round", corner_radius: float = 0.0) -> tuple[list, list]:
     """Slot from its two arc centres and arc 1's start point (all uv).
 
     Returns (solver points [c1, c2, a1s, a1e, a2s, a2e], closed outline uv). Arc 1 runs CCW from
     a1s = c1 + n*r to a1e = c1 - n*r around the far end of c1; arc 2 from c2 - n*r to c2 + n*r.
+    ``style`` "square" (v8 Block 3): a rectangle around the centre line instead of round ends. As in
+    SOLIDWORKS' straight slot, the length is measured between the two centre points, so the square
+    ends reach half a width past each centre; ``corner_radius`` (0 to half the width) rounds the corners.
     """
     c1, c2, a1s = (np.asarray(p, dtype=float)[:2] for p in (c1, c2, a1s))
     d = c2 - c1
@@ -397,6 +412,21 @@ def slot_outline_uv(c1, c2, a1s, segments: int = 16) -> tuple[list, list]:
     n = np.array([-d[1], d[0]])
     r = max(float(np.linalg.norm(a1s - c1)), 1e-6)
     pts = [c1, c2, c1 + n * r, c1 - n * r, c2 - n * r, c2 + n * r]
+    if str(style).lower().startswith("square"):
+        rc = min(max(float(corner_radius), 0.0), r)
+        mid = (c1 + c2) / 2.0
+        half_len = length / 2.0 + r
+        outline = []
+        steps = max(segments // 2, 2) if rc > 1e-9 else 0
+        for (sx, sy), start in (((1, 1), 0.0), ((-1, 1), 90.0), ((-1, -1), 180.0), ((1, -1), 270.0)):
+            centre = mid + d * sx * (half_len - rc) + n * sy * (r - rc)
+            if steps == 0:
+                outline.append(centre)
+                continue
+            for a in np.linspace(math.radians(start), math.radians(start + 90.0), steps + 1):
+                outline.append(centre + rc * (math.cos(a) * d + math.sin(a) * n))
+        outline.append(outline[0])
+        return [tuple(p) for p in pts], [tuple(p) for p in outline]
     a_n = math.atan2(n[1], n[0])
     outline = [c1 + r * np.array([math.cos(a), math.sin(a)]) for a in np.linspace(a_n, a_n + math.pi, segments + 1)]
     outline += [c2 + r * np.array([math.cos(a), math.sin(a)]) for a in np.linspace(a_n + math.pi, a_n + 2 * math.pi, segments + 1)]
@@ -404,14 +434,16 @@ def slot_outline_uv(c1, c2, a1s, segments: int = 16) -> tuple[list, list]:
     return [tuple(p) for p in pts], [tuple(p) for p in outline]
 
 
-def sample_slot(c1: np.ndarray, c2: np.ndarray, width: float, plane: SketchPlane) -> tuple[np.ndarray, np.ndarray]:
-    """(control_points, outline) of a straight slot with arc centres c1, c2 and the given width."""
+def sample_slot(c1: np.ndarray, c2: np.ndarray, width: float, plane: SketchPlane, style: str = "round",
+                corner_radius: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """(control_points, outline) of a straight slot with arc centres c1, c2 and the given width
+    (``style`` "square": square ends with ``corner_radius``)."""
     u1, u2 = np.asarray(plane.world_to_uv(c1)), np.asarray(plane.world_to_uv(c2))
     d = u2 - u1
     length = float(np.linalg.norm(d))
     d = d / length if length > 1e-12 else np.array([1.0, 0.0])
     a1s = u1 + np.array([-d[1], d[0]]) * (width / 2.0)
-    pts, outline = slot_outline_uv(u1, u2, a1s)
+    pts, outline = slot_outline_uv(u1, u2, a1s, style=style, corner_radius=corner_radius)
     control = np.asarray([plane.uv_to_world(*pts[i]) for i in (0, 1, 2)], dtype=float)
     return control, np.asarray([plane.uv_to_world(u, v) for u, v in outline], dtype=float)
 
@@ -826,6 +858,9 @@ class SketchWorkflowManager:
                     v_pt = np.asarray(mesh.points[cid], dtype=float)
                     offer(1, v_pt, SnapCandidate(v_pt, "Edge", "Part vertex/edge"))
 
+        if settings.endpoints or settings.coincident:
+            origin = np.zeros(3)
+            offer(1, origin, SnapCandidate(origin, "Origin", "Origin"))
         best: SnapCandidate | None = groups[min(groups)][1] if groups else None
         applied_constraints: list[str] = []
         if best is not None:
@@ -890,8 +925,7 @@ class SketchWorkflowManager:
             feat.is_projected = True
 
         if auto_dimension:
-            self._populate_default_dimensions(feat)
-            feat.defined = True
+            self._populate_default_dimensions(feat)  # v8 Block 4: defined only when the solver says so
         self._validate_feature(feat)
         self.features.append(feat)
         return feat
@@ -950,9 +984,7 @@ class SketchWorkflowManager:
         elif not feat.dimensions:
             self._populate_default_dimensions(feat)
         self._apply_dimensions_to_geometry(feat)
-        self._validate_feature(feat)
-        if not feat.has_error:
-            feat.defined = True
+        self._validate_feature(feat)  # v8 Block 4: a dimension alone never marks the entity defined
         self._propagate_children(feat.feature_id)
         return not feat.has_error
 
@@ -969,7 +1001,6 @@ class SketchWorkflowManager:
         self._apply_dimensions_to_geometry(feat)
         self._validate_feature(feat)
         if not feat.has_error:
-            feat.defined = True
             delta = feat.points[0] - old_p0
             self._propagate_children(feat.feature_id, delta_override=delta)
         return not feat.has_error
@@ -1157,7 +1188,7 @@ def export_sketches_to_dxf(
 
         if feat.construction:
             layer = "SKETCH_CONSTRUCTION"
-        elif feat.defined or feat.assigned_setup_color:
+        elif feat.state == "defined":
             layer = "SKETCH_DEFINED"
         else:
             layer = "SKETCH_UNDERDEFINED"

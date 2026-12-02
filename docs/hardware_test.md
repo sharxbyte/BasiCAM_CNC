@@ -213,3 +213,19 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 - [ ] Move by dragging: the part follows the mouse and snaps to the billet's corners; Esc cancels.
 - [ ] Sketch on a face, Line: click on a model corner starts the line there; click, click chains; a drag draws one line.
 - [ ] Tool inventory: T-slot / dovetail necks plain grey, fly cutter round with an insert, reamer straight; the title-bar X closes the window (asks only with unapplied edits).
+
+## 26. v8: dimensions, slots, snapping
+
+- [ ] Sketch two points, Smart Dimension (D), click both: with no further click the dimension follows the mouse; above / below gives the horizontal distance, left / right the vertical, beside the line the true distance; the next click opens the Modify box.
+- [ ] In the Modify box, the mouse wheel and the arrows step the value and the sketch follows; Esc puts everything back; Reverse direction moves the other end; Enter keeps it and the tool stays active (Esc twice leaves it).
+- [ ] A dimension that over-defines the sketch asks driven / driving; a driven one is grey in brackets.
+- [ ] Slot with Square ends and a corner radius; select a line and click Slot: the width follows the mouse and the line becomes the centre line.
+- [ ] Drag a sketch point onto a model corner: it snaps, and the point turns defined; drag with Ctrl held: no snap.
+
+## 27. v8: tool holding, table, clamps, patterns
+
+- [ ] Machine settings > Tool holding: ER11 with your collets; a 12 mm shank tool is refused with "ER11 holds 0.5-7 mm shanks".
+- [ ] Machine setup > Table: leave it empty and finish (nothing asks for it); then set your table and its T6 slots, measured.
+- [ ] Place clamp: it snaps into the nearest slot and slides along it; a jog or a program into the clamp is refused.
+- [ ] Place fixture, put a part on it, tick Lock to fixture, move the fixture: the part follows.
+- [ ] Batch pattern a part 3 x 2 on a blank: every copy has its operations; Delete one copy > Turn off selected leaves its place empty; the G-code skips it.

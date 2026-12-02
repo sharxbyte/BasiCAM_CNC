@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 APP_NAME = "BasiCAM CNC"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 LICENSE_NAME = "GNU General Public License v3.0 or later (GPL-3.0-or-later)"
 REPO_URL = "https://github.com/sharxbyte/BasiCAM_CNC"
 
