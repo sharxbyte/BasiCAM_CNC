@@ -32,7 +32,7 @@ PANEL_RULES: dict[str, object] = {"Tool table": "changer"}
 # Window attributes (widgets) shown only when the rule matches.
 WIDGET_RULES: dict[str, object] = {
     "wrap_rotary": "rotary",
-    "spindle_start_button": "spindle",
+    "spindle_toggle_button": "spindle",  # v6: the one Spindle On / Off toggle
     # v4 Block 6: spindle controls for spindle machines; the gated test fire for lasers
     "spindle_rpm": "spindle",
     "spindle_direction": "spindle",
@@ -42,8 +42,8 @@ WIDGET_RULES: dict[str, object] = {
     "spindle_state_label": "spindle",
     "laser_test_button": "laser",
 }
-# Never hidden, whatever the machine (KILL, feed hold, spindle / beam stop).
-NEVER_HIDDEN = ("kill_button", "hold_button", "spindle_stop_button")
+# Never hidden, whatever the machine (KILL, which also stops the spindle / beam, and feed hold).
+NEVER_HIDDEN = ("kill_button", "hold_button")
 
 MILL_KINDS = ("Rough", "Finish", "Pocket", "Profile", "Trace", "Drill", "Ream", "Tap", "Engrave")
 CUT_KINDS = ("Cut", "Engrave", "Trace")

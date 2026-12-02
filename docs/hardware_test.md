@@ -181,3 +181,19 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 - [ ] Machine settings > Auxiliaries lists every auxiliary; only ticked ones appear in the Auxiliaries tab, in operations and in the G-code. A machine with none shows the hint and the program has no M7 / M8 / M10.
 - [ ] Manual auxiliary buttons are refused when disconnected, while a program runs and in Setup mode.
+
+## 22. Machine tabs, preflight tab and DRO (v6)
+
+- [ ] The DRO sits above every machine tab: white on black (dark) / black on white (light), X red, Y green, Z blue frames; the spindle cell shows the RPM, outlined red when off and green when on.
+- [ ] After connecting, the Preflight tab opens highlighted green and every other machine tab is greyed out; KILL stays usable.
+- [ ] Before homing, the Preflight tab's arrows jog each axis at most 5 mm at 300 mm/min (check each axis has power); Home, Unlock and Soft reset work there; nothing moves from other tabs or the keyboard.
+- [ ] Leave the Preflight tab and come back, or press Start preflight again: the preflight can always be run again.
+- [ ] Z probe: tick "Z probe / touch plate present", set the plate height (switch in / mm), stop the spindle, touch the plate to the bit tip: the probe input reads ON; lift it: OFF; the probe tick is then offered.
+- [ ] Preflight complete: the other tabs open; Controller has the Spindle On / Off toggle (M3 / M5), Home, Unlock, Soft reset, zeroing and the program row; Jog has the pad.
+- [ ] Overrides do nothing until Enable overrides is ticked; unticking returns feed, rapid and spindle to 100 %.
+- [ ] Scrolling over a field you have not clicked scrolls the page; click the field (yellow outline) and the wheel changes it.
+
+## 23. Accessibility
+
+- [ ] Accessibility > Colour vision: Deuteranopia and Protanopia each change the axis colours in the DRO, the 3D view and the triad, and the three axes stay easy to tell apart for that type.
+- [ ] Brightness and contrast sliders change the window live; Reset returns to normal. Large text enlarges the text and the DRO; nothing in the header is cut off.

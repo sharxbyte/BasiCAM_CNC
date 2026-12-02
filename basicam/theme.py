@@ -30,7 +30,7 @@ TOKENS: dict[str, str] = {
     "grid": "#405052",
     "grid_label": "#7a8a8c",
     "origin": "#f2f4f3",
-    "axis_x": "#f28c28",
+    "axis_x": "#ff5252",  # v6: X red, Y green, Z blue (the usual CAD / CNC convention)
     "axis_y": "#3fb950",
     "axis_z": "#4c8dff",
     "toolpath_cut": "#ff9f1c",
@@ -66,6 +66,15 @@ TOKENS: dict[str, str] = {
     "terminal_response": "#9fd8a8",
     "terminal_text": "#e4e9e5",
     "accent_text": "#c2df54",  # accent used as text colour (must read on the panel colour)
+    # v6: DRO, spindle state, selected field, preflight-to-do highlight
+    "dro_bg": "#000000",
+    "dro_text": "#ffffff",
+    "spindle_on": "#3fb950",
+    "spindle_off": "#ff5252",
+    "focus": "#ffd400",
+    "focus_bg": "#3b3500",
+    "preflight": "#2e9e44",
+    "on_preflight": "#ffffff",
 }
 
 # v4 Block 7: the light palette (same token names). Red only for error, keepout and kill.
@@ -86,9 +95,9 @@ LIGHT_TOKENS: dict[str, str] = {
     "grid": "#c9d1cd",
     "grid_label": "#6b7775",
     "origin": "#1c2422",
-    "axis_x": "#d9730d",
-    "axis_y": "#2f8f3e",
-    "axis_z": "#2f6fd6",
+    "axis_x": "#d32f2f",
+    "axis_y": "#2e7d32",
+    "axis_z": "#1565c0",
     "toolpath_cut": "#e07b00",
     "toolpath_rapid": "#7b4fd6",
     "sim_marker": "#038a6b",
@@ -119,6 +128,14 @@ LIGHT_TOKENS: dict[str, str] = {
     "terminal_response": "#000000",
     "terminal_text": "#000000",  # console text is black in light mode
     "accent_text": "#14659e",
+    "dro_bg": "#ffffff",
+    "dro_text": "#000000",
+    "spindle_on": "#2e7d32",
+    "spindle_off": "#d32f2f",
+    "focus": "#c9a400",
+    "focus_bg": "#fff3b0",
+    "preflight": "#2e7d32",
+    "on_preflight": "#ffffff",
 }
 # Colour-blind light variant: Okabe-Ito, with the yellow replaced where it would vanish on white.
 COLORBLIND_LIGHT_TOKENS: dict[str, str] = {
@@ -155,7 +172,8 @@ COLORBLIND_TOKENS: dict[str, str] = {
 SETUP_PALETTE_DEFAULT: tuple[str, ...] = ("#c2df54", "#68b5e8", "#e89f54", "#c58be8", "#5ad2b0", "#d6b58a")
 SETUP_PALETTE_COLORBLIND: tuple[str, ...] = ("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#CC79A7")
 
-ERROR_TOKENS = frozenset({"error", "keepout", "kill"})  # the only tokens that may be red (errors, keep-outs, KILL)
+# the only tokens that may be red: errors, keep-outs, KILL, and (owner, v6) the X axis and spindle-off outline
+ERROR_TOKENS = frozenset({"error", "keepout", "kill", "axis_x", "spindle_off"})
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 ACTIVE: dict[str, str] = dict(TOKENS)
@@ -177,6 +195,122 @@ def colorblind_variant(tokens: dict[str, str] | None = None, mode: str = "dark")
     if mode == "light":
         result.update(COLORBLIND_LIGHT_TOKENS)
     return result
+
+
+# ---------------------------------------------------------------- accessibility (v6 Block 4)
+VISION_MODES = ("normal", "deuteranopia", "protanopia")
+VISION_LABELS = {"normal": "Normal", "deuteranopia": "Deuteranopia (red-green, most common)",
+                 "protanopia": "Protanopia (red-green, red weak)"}
+# Deuteranopia: the Okabe-Ito palette above (COLORBLIND_TOKENS), plus the v6 state colours.
+DEUTERANOPIA_EXTRA = {"spindle_on": "#56B4E9", "spindle_off": "#E69F00", "preflight": "#0072B2"}
+DEUTERANOPIA_LIGHT_EXTRA = {"axis_x": "#B35C00", "axis_y": "#0060A0", "axis_z": "#A0407A",
+                            "spindle_on": "#0072B2", "spindle_off": "#B35C00", "preflight": "#0060A0"}
+# Protanopia (reds look dark): amber / blue / magenta axes (IBM colour-blind safe set), orange errors.
+PROTANOPIA_TOKENS: dict[str, str] = {
+    "axis_x": "#FFB000",
+    "axis_y": "#648FFF",
+    "axis_z": "#DC267F",
+    "highlight": "#785EF0",
+    "selection": "#FFB000",
+    "toolpath_cut": "#FE6100",
+    "toolpath_rapid": "#648FFF",
+    "sim_marker": "#785EF0",
+    "ok": "#648FFF",
+    "warning": "#FFB000",
+    "error": "#FE6100",
+    "keepout": "#FE6100",
+    "sketch_underdefined": "#FFB000",
+    "accent": "#FFB000",
+    "accent_text": "#FFB000",
+    "tool": "#648FFF",
+    "spindle_on": "#648FFF",
+    "spindle_off": "#FE6100",
+    "preflight": "#3A63D8",
+}
+PROTANOPIA_LIGHT_TOKENS: dict[str, str] = {
+    "axis_x": "#A06E00",
+    "axis_y": "#3A63D8",
+    "axis_z": "#B0186A",
+    "selection": "#3A63D8",
+    "warning": "#8a6d00",
+    "sketch_underdefined": "#8a6d00",
+    "accent": "#3A63D8",
+    "accent_hover": "#5079E0",
+    "on_accent": "#ffffff",
+    "accent_text": "#3A63D8",
+    "ok": "#3A63D8",
+    "spindle_on": "#3A63D8",
+    "spindle_off": "#C24A00",
+    "error": "#C24A00",
+    "keepout": "#C24A00",
+    "preflight": "#3A63D8",
+}
+# chrome tokens brightness / contrast act on (not the semantic colours, not the DRO's black / white)
+CHROME_TOKENS = ("background", "panel", "panel_alt", "line", "text", "muted", "header", "input", "disabled_text",
+                 "disabled_line", "selected_row", "gutter", "viewport_bg", "grid", "grid_label", "terminal_text")
+BASE_FONT_PX = 13
+LARGE_FONT_PX = 16
+FONT: dict[str, float] = {"scale": 1.0}
+
+
+def vision_mode(settings=None) -> str:
+    """access/vision; the old view/colorblind_axes switch means Deuteranopia."""
+    if settings is None:
+        return "normal"
+    value = str(settings.value("access/vision", "") or "").strip().lower()
+    if value in VISION_MODES:
+        return value
+    return "deuteranopia" if _as_bool(settings.value("view/colorblind_axes", False)) else "normal"
+
+
+def vision_variant(tokens: dict[str, str], vision: str, mode: str) -> dict[str, str]:
+    if vision == "deuteranopia":
+        result = colorblind_variant(tokens, mode)
+        result.update(DEUTERANOPIA_EXTRA)
+        if mode == "light":
+            result.update(DEUTERANOPIA_LIGHT_EXTRA)
+        return result
+    if vision == "protanopia":
+        result = dict(tokens)
+        result.update(PROTANOPIA_TOKENS)
+        if mode == "light":
+            result.update(PROTANOPIA_LIGHT_TOKENS)
+        return result
+    return dict(tokens)
+
+
+def _int_setting(settings, key: str, default: int = 0) -> int:
+    try:
+        return int(float(settings.value(key, default))) if settings is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def adjust(hex_color: str, brightness: int, contrast: int) -> str:
+    """Brightness (-50..50) shifts lightness; contrast (-50..50) pushes lightness away from (or toward) mid grey."""
+    value = hex_color.lstrip("#")
+    r, g, b = (int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    h, lightness, s = colorsys.rgb_to_hls(r, g, b)
+    lightness = 0.5 + (lightness - 0.5) * (1.0 + max(-50, min(50, contrast)) / 100.0)
+    lightness += max(-50, min(50, brightness)) / 100.0 * 0.3
+    lightness = max(0.0, min(1.0, lightness))
+    r, g, b = colorsys.hls_to_rgb(h, lightness, s)
+    return "#" + "".join(f"{round(c * 255):02x}" for c in (r, g, b))
+
+
+def apply_brightness_contrast(tokens: dict[str, str], brightness: int, contrast: int) -> dict[str, str]:
+    if not brightness and not contrast:
+        return tokens
+    result = dict(tokens)
+    for key in CHROME_TOKENS:
+        if key in result:
+            result[key] = adjust(result[key], brightness, contrast)
+    return result
+
+
+def font_px(base: float) -> int:
+    """A font size scaled by the Large text setting."""
+    return int(round(base * FONT["scale"]))
 
 
 def theme_mode(settings=None) -> str:
@@ -201,23 +335,28 @@ def load_overrides(settings) -> dict[str, str]:
     return overrides
 
 
-def palette(settings=None, colorblind: bool | None = None, mode: str | None = None) -> dict[str, str]:
-    if colorblind is None:
-        colorblind = bool(settings is not None and _as_bool(settings.value("view/colorblind_axes", False)))
+def palette(settings=None, colorblind: bool | None = None, mode: str | None = None,
+            vision: str | None = None) -> dict[str, str]:
+    """The active colours: theme (dark / light), colour-vision mode, brightness and contrast (v6 Block 4).
+    ``colorblind=True`` is the older switch and means Deuteranopia."""
+    if vision is None:
+        vision = "deuteranopia" if colorblind else ("normal" if colorblind is False else vision_mode(settings))
     mode = mode or theme_mode(settings)
     base_tokens = LIGHT_TOKENS if mode == "light" else TOKENS
-    base = colorblind_variant(base_tokens, mode) if colorblind else dict(base_tokens)
+    base = vision_variant(base_tokens, vision, mode)
     if mode == "dark":
         base.update(load_overrides(settings))  # colour overrides are made against the dark palette
-    return base
+    return apply_brightness_contrast(base, _int_setting(settings, "access/brightness"),
+                                     _int_setting(settings, "access/contrast"))
 
 
 def activate(settings=None, colorblind: bool | None = None, mode: str | None = None) -> dict[str, str]:
     ACTIVE.clear()
-    ACTIVE.update(palette(settings, colorblind, mode))
-    if colorblind is None:
-        colorblind = bool(settings is not None and _as_bool(settings.value("view/colorblind_axes", False)))
-    ACTIVE_SETUP_PALETTE[:] = list(SETUP_PALETTE_COLORBLIND if colorblind else SETUP_PALETTE_DEFAULT)
+    vision = "deuteranopia" if colorblind else ("normal" if colorblind is False else vision_mode(settings))
+    ACTIVE.update(palette(settings, mode=mode, vision=vision))
+    ACTIVE_SETUP_PALETTE[:] = list(SETUP_PALETTE_COLORBLIND if vision != "normal" else SETUP_PALETTE_DEFAULT)
+    FONT["scale"] = LARGE_FONT_PX / BASE_FONT_PX if (settings is not None and
+                                                    _as_bool(settings.value("access/large_text", False))) else 1.0
     _sync_legacy()
     return ACTIVE
 
@@ -252,7 +391,7 @@ def _sync_legacy() -> None:
             "error": ACTIVE["error"],
             **{key: ACTIVE[key] for key in ("header", "input", "disabled_text", "disabled_line", "on_accent",
                                             "accent_hover", "badge_line", "selected_row", "accent_text",
-                                            "terminal_text")},
+                                            "terminal_text", "focus", "focus_bg", "preflight", "on_preflight")},
         }
     )
 

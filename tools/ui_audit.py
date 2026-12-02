@@ -175,6 +175,14 @@ def screen_duplicates(window) -> list[tuple[str, str]]:
                 continue
             label = _norm_label(widget.text())
             if label and label not in SCREEN_JUSTIFIED:
+                # v6: the group box title is part of the label ("Feed: 100 %" is not "Spindle: 100 %")
+                from PySide6.QtWidgets import QGroupBox
+
+                group = widget.parentWidget()
+                while group is not None and not isinstance(group, QGroupBox):
+                    group = group.parentWidget()
+                if group is not None and group.title().strip():
+                    label = f"{_norm_label(group.title())}: {label}"
                 items.append((label, widget, _tab_path(widget, window)))
     found = []
     for i, (label, widget, path) in enumerate(items):
@@ -350,6 +358,20 @@ def run(fire: bool = False) -> list[tuple[str, str]]:
                         window.theme_toggle.setChecked(True)
                         found += [(kind, f"[light] {detail}") for kind, detail in static_checks(window)]
                         window.theme_toggle.setChecked(False)
+                        from PySide6.QtCore import QCoreApplication, QEvent
+
+                        def flush():  # rebuilt rows: let the replaced widgets go before counting
+                            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+                        for vision in ("deuteranopia", "protanopia"):  # v6 Block 5: accessibility passes
+                            window.set_vision_mode(vision)
+                            flush()
+                            found += [(kind, f"[{vision}] {detail}") for kind, detail in static_checks(window)]
+                        window.set_vision_mode("normal")
+                        window.large_text_action.setChecked(True)
+                        flush()
+                        found += [(kind, f"[large text] {detail}") for kind, detail in static_checks(window)]
+                        window.large_text_action.setChecked(False)
                     if fire:
                         found += fire_checks(window)
                     if kw is None:

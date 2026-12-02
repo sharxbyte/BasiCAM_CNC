@@ -142,6 +142,9 @@ def parse_grbl_capabilities(lines: list[str]) -> GrblCapabilities | None:
     return GrblCapabilities(info.version, info.options, info.axes or "XYZ", info.kind)
 
 
+OVERRIDE_BYTES = frozenset(bytes([code]) for code in range(0x90, 0x98))  # GRBL feed / rapid overrides
+
+
 class GrblController:
     def __init__(self, port: str, baudrate: int = 115200) -> None:
         self.port = serial.Serial(
@@ -175,7 +178,8 @@ class GrblController:
             raise RuntimeError("The serial controller is not connected.")
         # 0x85 jog cancel; 0x99 / 0x9A / 0x9B spindle override 100 % / +10 % / -10 % (v4 Block 6)
         # 0x9E toggles the spindle stop override during a feed hold (v5 Block 2 pause)
-        if command not in {b"?", b"!", b"~", b"\x18", b"\x85", b"\x99", b"\x9a", b"\x9b", b"\x9e"}:
+        # 0x90-0x94 feed override, 0x95-0x97 rapid override (v6 Block 1 Overrides tab)
+        if command not in {b"?", b"!", b"~", b"\x18", b"\x85", b"\x99", b"\x9a", b"\x9b", b"\x9e"} | OVERRIDE_BYTES:
             raise ValueError("Unsupported GRBL real-time command.")
         with self.lock:
             self.port.write(command)

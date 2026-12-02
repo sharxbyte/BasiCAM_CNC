@@ -106,6 +106,20 @@ def machine_readiness(action: str, ctx: ReadinessContext) -> Readiness:
         if in_alarm(ctx):
             return Readiness(False, "The controller is in alarm.", "Unlock")
         return OK
+    if action == "preflight":
+        # v6 Block 2: the preflight (a tab) can be started any time once the controller is identified;
+        # it is not motion. Its jogs are checked separately (preflight_jog).
+        return OK
+    if action == "preflight_jog":
+        # v6 Block 2: inside the Preflight tab the axes may be jogged to check they have power, even before
+        # the position is verified (the window caps those jogs: short and slow, GRBL's hard limits stay on)
+        if in_alarm(ctx):
+            if homing_clears_alarm(ctx) and ctx.has_homing_switches:
+                return Readiness(False, "The controller is in alarm until it is homed (or unlocked).", "Home")
+            return Readiness(False, "The controller is in alarm.", "Unlock")
+        if state not in ("idle", "jog"):
+            return Readiness(False, f"The controller must be Idle ({ctx.state or 'no status yet'}).", "Wait")
+        return OK
     if action == "console_setting":
         if state in ("run", "jog", "home"):
             return Readiness(False, "Settings can be changed only while the machine is stopped.", "Wait")

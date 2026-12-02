@@ -1,14 +1,16 @@
 # BasiCAM CNC feature outline
 
 Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks), roadmap v3
-(11 pre-release fixes), roadmap v4 (12 machine-operation fixes) and roadmap v5 (Setup / Machine split, background
-jobs, machine auxiliaries), and the safety boundaries it keeps.
+(11 pre-release fixes), roadmap v4 (12 machine-operation fixes), roadmap v5 (Setup / Machine split, background
+jobs, machine auxiliaries) and roadmap v6 (tabbed machine panel, preflight tab, DRO, accessibility),
+and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
 - Hard limits and keep-out zones cannot be overridden by any setting, code path, console, editor or manual control. This includes the lathe's moving keep-outs (chuck, jaws, collet, tailstock, steady rest) and rotary swings into keep-outs.
 - Soft limits are enforced everywhere; only a per-axis Released switch, with the `release_soft_limits` gate on, bypasses them.
 - No tool assignment and no G-code from under-defined or broken (non-construction) sketch geometry, or from a sketch that fails Check Sketch (gaps, overlaps, zero-length or self-crossing entities).
+- Before the position is verified, preflight jogs (Preflight tab only) are capped at 5 mm and 300 mm/min; outside the tab nothing moves until the preflight is complete.
 - Every "allow breaking this rule" switch (Settings > Advanced) starts off and needs its warning acknowledged; Beginner mode forces them all off. This includes `laser_test_fire`.
 - A running program cannot be edited until the machine and spindle are stopped; it is re-checked before resuming. The tool table and manual auxiliaries cannot be changed while it runs.
 - Console and editor input that would collide, cross a hard limit or enter a keep-out zone is refused.
@@ -44,7 +46,7 @@ jobs, machine auxiliaries), and the safety boundaries it keeps.
 | Machine-type UI | `ui_visibility.py` | Which commands, panels and operation types show for the loaded machine |
 | Connection | `grbl_handshake.py`, `ports_dialog.py`, `limit_test.py` | Boot-banner handshake with retries and diagnostics, firmware detection (GRBL / grblHAL / FluidNC), Auto baud, Test connection, ports window, limit diagnostics and the guided limit-switch test |
 | Readiness | `machine_readiness.py` | The single gate and the Ready checklist (connect, identify, alarm, verify, preflight, ready) |
-| Machine screen | `kill_button.py`, `manual_cut.py`, `toggle_switch.py`, `flow_layout.py` | The one KILL per machine window; Setup / Machine and Dark / Light slide switches; the wrapping header row; Machine mode's Manual cut tab (tool / material feeds with overrides, live guard check, relative DRO) |
+| Machine screen | `kill_button.py`, `manual_cut.py`, `toggle_switch.py`, `flow_layout.py`, `dro_widget.py`, `highlight_tabs.py`, `wheel_guard.py` | The pinned high-contrast DRO; machine tabs (Preflight highlighted green until done, the others greyed); no wheel edits on unselected fields; the one KILL per machine window; Setup / Machine and Dark / Light slide switches; the wrapping header row; Machine mode's Manual cut tab (tool / material feeds with overrides, live guard check, relative DRO) |
 | Manual controller | `jog_pad.py` | Jog pad: X/Y cross with diagonals, Z column, per-axis steps with Custom, Link X/Y, feeds, hold to move, rotary rows, KILL |
 | Kinematics | `kinematics.py` | Forward / inverse kinematics for 3-axis, 4th axis, table-table, head-table, lathe, live tooling, U/V taper; 3+2 frames |
 | Motion guard | `motion_guard.py` | Tool-envelope checks for moves and programs (HARD / KEEPOUT / COLLISION / SOFT), multi-axis joint moves, tool changes |

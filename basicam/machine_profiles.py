@@ -12,7 +12,7 @@ import uuid
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Iterable
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QGridLayout,
@@ -178,6 +178,8 @@ class MachineProfile:
     rapid_mm_min: float = 3000.0
     homing_direction: str = "max"  # GRBL default: homes to max, travel negative
     probe_present: bool = False
+    probe_plate_mm: float = 0.0  # v6 Block 2: touch plate height (stored in mm)
+    probe_unit: str = "mm"  # unit the plate height is shown in ("mm" or "in")
     tool_change_mode: str = "Manual"
     notes: str = ""
     keep_out_zones: list[KeepOutZone] = field(default_factory=list)
@@ -1035,12 +1037,20 @@ class PreflightDialog(QDialog):
 
     def __init__(self, machine: MachineProfile | None, axes: str = "XYZ", parent=None, pad=None,
                  actions: dict | None = None, kill=None, flips: dict | None = None, on_flip=None,
-                 spindle_test=None, spindle_kind: str = "") -> None:
+                 spindle_test=None, spindle_kind: str = "", embedded: bool = False, on_complete=None,
+                 on_restart=None, on_probe_change=None) -> None:
         """``pad``: the host's jog pad (preflight jogs); ``actions``: home / unlock / hold callables;
         ``kill``: the kill sequence, shown as this window's one KILL at its bottom right (v4 Block 3).
         With a pad, the ticks are offered once the machine position is verified (homing proves the axes
         move; v4 Block 1), see ``update_status(verified=...)``."""
         super().__init__(parent)
+        self.embedded = embedded  # v6 Block 2: shown inside the machine panel's Preflight tab
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+        self.on_complete = on_complete
+        self.on_restart = on_restart
+        self.on_probe_change = on_probe_change
+        self.completed = False
         self.setWindowTitle("Preflight check")
         self.setObjectName("preflightWindow")
         self.machine = machine
@@ -1050,7 +1060,8 @@ class PreflightDialog(QDialog):
         layout = QVBoxLayout(self)
         intro = QLabel(
             "Jog each axis a short way to check that it moves freely, and look at the machine to make sure "
-            "the workspace is clear. Tick each item when done; until then only the jogs in this window work."
+            "the workspace is clear. Tick each item when done; until then only the jogs in this "
+            + ("tab" if embedded else "window") + " work."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -1095,6 +1106,7 @@ class PreflightDialog(QDialog):
                 self.spindle_test_button.clicked.connect(lambda *_: spindle_test())
                 grid.addWidget(self.spindle_test_button, len(axes) + 1, 1, 1, 2)
         layout.addLayout(grid)
+        self._build_probe_section(layout, machine)
         self.action_buttons: dict[str, QPushButton] = {}
         if actions:
             row = QHBoxLayout()
@@ -1133,7 +1145,12 @@ class PreflightDialog(QDialog):
             self.setup_soft.hide()
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self._accept)
-        self.buttons.rejected.connect(self.reject)
+        if embedded:
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Preflight complete")
+            self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Start over")
+            self.buttons.rejected.connect(lambda: self.on_restart() if self.on_restart else None)
+        else:
+            self.buttons.rejected.connect(self.reject)
         self.kill_button = None
         if kill is not None:
             from basicam.kill_button import KillButton, add_bottom_right
@@ -1145,7 +1162,92 @@ class PreflightDialog(QDialog):
         self._update()
 
     def is_complete(self) -> bool:
-        return all(box.isChecked() for box in self.boxes.values())
+        return all(box.isChecked() for key, box in self.boxes.items() if self._required(key))
+
+    def _required(self, key: str) -> bool:
+        if key == "probe":
+            return bool(self.probe_present.isChecked())
+        return True
+
+    # ------------------------------------------------------------ Z probe (v6 Block 2)
+    def _build_probe_section(self, layout, machine) -> None:
+        box = QGroupBox("Z probe / touch plate")
+        form = QGridLayout(box)
+        self.probe_present = QCheckBox("Z probe / touch plate present")
+        self.probe_present.setChecked(bool(getattr(machine, "probe_present", False)))
+        form.addWidget(self.probe_present, 0, 0, 1, 3)
+        form.addWidget(QLabel("Plate height"), 1, 0)
+        self.plate_height = QDoubleSpinBox()
+        self.plate_height.setDecimals(4)
+        self.plate_height.setRange(0.0, 100.0)
+        form.addWidget(self.plate_height, 1, 1)
+        self.plate_unit = QPushButton("mm")
+        self.plate_unit.setCheckable(True)
+        self.plate_unit.setToolTip("Show the plate height in millimetres or inches.")
+        form.addWidget(self.plate_unit, 1, 2)
+        self.probe_help = QLabel("Test: stop (clamp) the spindle, then touch the tip of the bit with the contact plate. "
+                                 "The probe input must turn on, and off again when you lift the plate.")
+        self.probe_help.setWordWrap(True)
+        form.addWidget(self.probe_help, 2, 0, 1, 3)
+        self.probe_state = QLabel("Probe input: off")
+        form.addWidget(self.probe_state, 3, 0, 1, 2)
+        self.probe_box = QCheckBox("Probe input turns on and off")
+        self.probe_box.setEnabled(False)
+        self.probe_box.setToolTip("Touch the plate to the bit (input on), then lift it (input off).")
+        self.probe_box.toggled.connect(self._update)
+        form.addWidget(self.probe_box, 4, 0, 1, 3)
+        self.boxes["probe"] = self.probe_box
+        layout.addWidget(box)
+        self._probe_seen_on = False
+        self._probe_seen_off = False
+        self._spindle_on = False
+        plate_mm = float(getattr(machine, "probe_plate_mm", 0.0) or 0.0)
+        self._plate_mm = plate_mm
+        self.plate_unit.setChecked(str(getattr(machine, "probe_unit", "mm")) == "in")
+        self._show_plate()
+        self.probe_present.toggled.connect(self._probe_settings_changed)
+        self.plate_unit.toggled.connect(lambda *_: (self._show_plate(), self._probe_settings_changed()))
+        self.plate_height.valueChanged.connect(self._plate_edited)
+        self._probe_settings_changed(notify=False)
+
+    def plate_mm(self) -> float:
+        return float(self._plate_mm)
+
+    def _show_plate(self) -> None:
+        inches = self.plate_unit.isChecked()
+        self.plate_unit.setText("in" if inches else "mm")
+        self.plate_height.blockSignals(True)
+        self.plate_height.setSuffix(" in" if inches else " mm")
+        self.plate_height.setValue(self._plate_mm / 25.4 if inches else self._plate_mm)
+        self.plate_height.blockSignals(False)
+
+    def _plate_edited(self, value: float) -> None:
+        self._plate_mm = float(value) * (25.4 if self.plate_unit.isChecked() else 1.0)
+        self._probe_settings_changed()
+
+    def _probe_settings_changed(self, *_args, notify: bool = True) -> None:
+        present = self.probe_present.isChecked()
+        for widget in (self.plate_height, self.plate_unit, self.probe_help, self.probe_state, self.probe_box):
+            widget.setVisible(present)
+        if notify and self.on_probe_change is not None:
+            self.on_probe_change(present, self._plate_mm, "in" if self.plate_unit.isChecked() else "mm")
+        self._update()
+
+    def _update_probe(self, pins: str, spindle_on: bool) -> None:
+        self._spindle_on = bool(spindle_on)
+        on = "P" in str(pins or "").upper()
+        self.probe_state.setText("Probe input: ON" if on else "Probe input: off")
+        if self._spindle_on:
+            self.probe_box.setEnabled(False)
+            self.probe_box.setToolTip("Stop the spindle before touching the plate to the bit.")
+            return
+        if on:
+            self._probe_seen_on = True
+        elif self._probe_seen_on:
+            self._probe_seen_off = True
+        ready = self._probe_seen_on and self._probe_seen_off
+        self.probe_box.setEnabled(ready)
+        self.probe_box.setToolTip("" if ready else "Touch the plate to the bit (input on), then lift it (input off).")
 
     def note_move(self, axis: str, sign: int) -> None:
         """A preflight jog was sent (recorded only; the ticks no longer wait for it)."""
@@ -1157,6 +1259,8 @@ class PreflightDialog(QDialog):
         """Ticks are offered once the position is verified; an alarm (unverified) clears them. The
         spindle tick also waits for the spindle test (v4 Block 6)."""
         for key, box in self.boxes.items():
+            if key == "probe":
+                continue  # offered by the probe test itself, homed or not
             if not verified and box.isChecked():
                 box.setChecked(False)
             offered = bool(verified) and (key != "spindle" or self._spindle_tested)
@@ -1175,8 +1279,9 @@ class PreflightDialog(QDialog):
             box.setToolTip("")
 
     def update_status(self, positions: dict, pins: str = "", enabled: dict | None = None,
-                      verified: bool | None = None, connected: bool | None = None) -> None:
+                      verified: bool | None = None, connected: bool | None = None, spindle_on: bool = False) -> None:
         """Live machine position and limit inputs per axis; which action buttons may be pressed."""
+        self._update_probe(pins, spindle_on)
         if connected is not None and self.kill_button is not None:
             self.kill_button.setEnabled(bool(connected))
         if verified is not None and self.pad is not None:
@@ -1193,12 +1298,19 @@ class PreflightDialog(QDialog):
                 button.setEnabled(bool(allowed))
 
     def _update(self) -> None:
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.is_complete())
+        if hasattr(self, "buttons"):
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.is_complete() and not self.completed)
 
     def _accept(self) -> None:
         if self.is_complete():
             self.wants_soft_limit_setup = self.setup_soft.isVisible() and self.setup_soft.isChecked()
-            self.accept()
+            if self.embedded:
+                self.completed = True
+                self._update()
+                if self.on_complete is not None:
+                    self.on_complete(self)
+            else:
+                self.accept()
 
 
 class BedFitDialog(QDialog):
