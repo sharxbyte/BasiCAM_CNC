@@ -134,13 +134,15 @@ class ToolpathDynamicsConfig:
     finish_feed_ratio: float = 0.75
     trochoidal_stepover_ratio: float = 0.12
     rapid_feed_mm_min: float = 3000.0
+    approach_feed_mm_min: float = 0.0  # v10 Block 9: machine default approach feed (0 = the max Z rate)
+    max_z_feed_mm_min: float = 0.0  # the machine's max Z rate (0 = unknown, no clamp)
 
 
 @dataclass
 class ToolpathSegment:
     """Single motion segment with feed override and dynamic metadata."""
 
-    kind: str  # "rapid", "plunge", "cut", "lead_in", "lead_out", "retract"
+    kind: str  # "rapid", "approach", "plunge", "cut", "lead_in", "lead_out", "retract"
     start: tuple[float, float, float]
     end: tuple[float, float, float]
     feed_mm_min: float
@@ -176,6 +178,8 @@ class ToolpathDynamicsEngine:
         surface_passes: list[list[tuple[float, float, float]]] | None = None,
         contour_paths: list[list[tuple[float, float]]] | None = None,
         drill_points: list[tuple[float, float]] | None = None,
+        undercut: bool = False,
+        tool_radius_mm: float | None = None,
     ) -> list[ToolpathSegment]:
         """Segments for one operation.
 
@@ -185,7 +189,17 @@ class ToolpathDynamicsEngine:
         Direction: climb runs the contour clockwise, conventional counter-clockwise; the first pass
         of each new layer is marked full-width (slotting) and fed slower.
         Surface passes (from basicam.surfacing) are emitted as given, never below the surface.
+        v10 Block 9: Climb / Conventional / Climb finish only per pass (material side aware); the descent runs
+        at the approach feed down to the clearance above the material face, then at the plunge feed; overtravel
+        runs past the path end before the retract; an undercut tool enters and leaves sideways past the edge
+        and refuses pockets, inside profiles and drilling (ValueError).
         """
+        from basicam import cut_direction as cdir
+
+        if undercut:
+            problem = cdir.undercut_problem(operation) or ("An undercut tool cannot drill." if drill_points else "")
+            if problem:
+                raise ValueError(problem)
         ox, oy, oz = setup.origin_mm if setup is not None else (0.0, 0.0, 0.0)
         safe_clear = float(getattr(setup, "safe_z_mm", self.config.clearance_z_mm)) if setup is not None else float(self.config.clearance_z_mm)
         retract_clear = float(getattr(setup, "retract_clearance_mm", self.config.retract_z_mm)) if setup is not None else float(self.config.retract_z_mm)
@@ -195,6 +209,15 @@ class ToolpathDynamicsEngine:
         cut_feed = max(10.0, float(operation.feed_mm_min))
         plunge_feed = max(5.0, cut_feed * float(self.config.plunge_feed_ratio))
         rapid_feed = max(cut_feed, float(self.config.rapid_feed_mm_min))
+        max_z = float(self.config.max_z_feed_mm_min or 0.0)
+        if max_z > 0:
+            plunge_feed = min(plunge_feed, max_z)
+        approach_feed = cdir.approach_feed(operation, float(self.config.approach_feed_mm_min or 0.0), max_z, rapid_feed)
+        clearance = cdir.approach_clearance(operation)
+        overtravel = max(0.0, float(getattr(operation, "overtravel_mm", 0.0) or 0.0))
+        inside = cdir.material_inside(operation)
+        radius = float(tool_radius_mm) if tool_radius_mm else max(float(operation.tool_diameter_mm), 0.1) / 2.0
+        side_out = radius + cdir.UNDERCUT_EXIT_CLEARANCE_MM  # undercut: the head clears the edge by this much
         rpm = int(operation.rpm)
         meta = {"op": operation.name, "tool": operation.tool}
         if setup is not None:
@@ -204,6 +227,14 @@ class ToolpathDynamicsEngine:
         def add(kind, start, end, feed, **extra):
             extra = {("pass" if key == "pass_" else key): value for key, value in extra.items()}
             segments.append(ToolpathSegment(kind, tuple(map(float, start)), tuple(map(float, end)), feed, rpm, {**meta, **extra}))
+
+        def descend(x, y, z_from, z_to, face_z, **extra):
+            """Approach feed down to the clearance above the material face, then the plunge feed."""
+            switch = float(face_z) + clearance
+            if z_from > switch + 1e-9 and switch > z_to + 1e-9:
+                add("approach", (x, y, z_from), (x, y, switch), approach_feed, approach=True, **extra)
+                z_from = switch
+            add("plunge", (x, y, z_from), (x, y, z_to), plunge_feed, **extra)
 
         if surface_passes:
             first = surface_passes[0][0]
@@ -230,7 +261,9 @@ class ToolpathDynamicsEngine:
 
         if drill_points:
             depth = abs(float(operation.depth_mm))
-            peck = max(0.0, float(getattr(operation, "peck_mm", 0.0) or 0.0))
+            from basicam.drilling import peck_for
+
+            peck = peck_for(operation)  # v10 Block 8: 0 unless Peck drilling is on
             for index, (x, y) in enumerate(drill_points, start=1):
                 x, y = float(x) + ox, float(y) + oy
                 add("rapid", (x, y, safe_z), (x, y, retract_z), rapid_feed, pass_=index, hole=index)
@@ -241,7 +274,7 @@ class ToolpathDynamicsEngine:
                     start_z = top - max(0.0, reached - 0.5) if reached > 0 else retract_z
                     if reached > 0:
                         add("rapid", (x, y, retract_z), (x, y, start_z), rapid_feed, pass_=index, hole=index)
-                    add("plunge", (x, y, start_z), (x, y, top - target), plunge_feed, pass_=index, hole=index)
+                    descend(x, y, start_z, top - target, top, pass_=index, hole=index)
                     add("retract", (x, y, top - target), (x, y, retract_z), rapid_feed, pass_=index, hole=index)
                     reached = target
                 add("rapid", (x, y, retract_z), (x, y, safe_z), rapid_feed, pass_=index, hole=index)
@@ -259,17 +292,53 @@ class ToolpathDynamicsEngine:
             if not paths:
                 return segments
             add("rapid", (paths[0][0][0], paths[0][0][1], safe_z), (paths[0][0][0], paths[0][0][1], safe_z), rapid_feed, pass_=0)
+            face = top
+            last = paths[-1][-1]
             for pass_idx, depth in enumerate(depths, start=1):
                 z_pass = top - depth
-                for ring_index, path in enumerate(paths):
+                climb = cdir.pass_is_climb(operation.direction, pass_idx, len(depths))
+                for ring_index, raw_path in enumerate(paths):
+                    path = cdir.orient_path(raw_path, climb, inside)
                     start = path[0]
-                    add("rapid", (start[0], start[1], retract_z), (start[0], start[1], retract_z), rapid_feed, pass_=pass_idx)
-                    add("plunge", (start[0], start[1], retract_z), (start[0], start[1], z_pass), plunge_feed, pass_=pass_idx)
+                    entry = start
+                    if undercut:  # come in sideways from past the edge
+                        if cdir.is_closed(path):
+                            n = cdir.outward_normal(path, 0, inside)
+                        else:
+                            a, b = path[0], path[1]
+                            length = max(math.dist(a, b), 1e-12)
+                            n = (-(b[0] - a[0]) / length, -(b[1] - a[1]) / length)
+                        entry = (start[0] + n[0] * side_out, start[1] + n[1] * side_out)
+                    add("rapid", (entry[0], entry[1], retract_z), (entry[0], entry[1], retract_z), rapid_feed, pass_=pass_idx)
+                    descend(entry[0], entry[1], retract_z, z_pass, face, pass_=pass_idx)
+                    if undercut:
+                        add("lead_in", (entry[0], entry[1], z_pass), (start[0], start[1], z_pass), cut_feed, pass_=pass_idx,
+                            lateral=True)
+                    tag = "climb" if climb else "conventional"
                     for a, b in zip(path[:-1], path[1:]):
-                        add("cut", (a[0], a[1], z_pass), (b[0], b[1], z_pass), cut_feed, pass_=pass_idx, ring=ring_index)
+                        add("cut", (a[0], a[1], z_pass), (b[0], b[1], z_pass), cut_feed, pass_=pass_idx, ring=ring_index,
+                            direction=tag)
                     end = path[-1]
+                    run_on = cdir.overtravel_path(path, overtravel)
+                    for b in run_on:
+                        add("cut", (end[0], end[1], z_pass), (b[0], b[1], z_pass), cut_feed, pass_=pass_idx, ring=ring_index,
+                            overtravel=True)
+                        end = b
+                    if undercut:  # leave sideways past the edge before any retract
+                        if cdir.is_closed(path):
+                            seg_i = 0 if run_on else len(path) - 2
+                            n = cdir.outward_normal(path, seg_i, inside)
+                        else:
+                            a, b = path[-2], path[-1]
+                            length = max(math.dist(a, b), 1e-12)
+                            n = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
+                        out = (end[0] + n[0] * side_out, end[1] + n[1] * side_out)
+                        add("lead_out", (end[0], end[1], z_pass), (out[0], out[1], z_pass), cut_feed, pass_=pass_idx,
+                            lateral=True)
+                        end = out
                     add("retract", (end[0], end[1], z_pass), (end[0], end[1], retract_z), rapid_feed, pass_=pass_idx)
-            last = paths[-1][-1]
+                    last = end
+                face = z_pass
             add("rapid", (last[0], last[1], retract_z), (last[0], last[1], safe_z), rapid_feed, final=True)
             return segments
 
@@ -280,10 +349,7 @@ class ToolpathDynamicsEngine:
         else:
             xmin, xmax, ymin, ymax = bounds_xy
             loop = [(xmin + ox, ymin + oy), (xmax + ox, ymin + oy), (xmax + ox, ymax + oy), (xmin + ox, ymax + oy), (xmin + ox, ymin + oy)]
-        area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(loop[:-1], loop[1:]))
-        climb = str(operation.direction).casefold().startswith("climb")
-        if (climb and area > 0) or (not climb and area < 0):
-            loop = loop[::-1]  # climb = clockwise, conventional = counter-clockwise
+        loops = {flag: cdir.orient_path(loop, flag, inside) for flag in (True, False)}
 
         depths = pass_depths(
             operation.depth_mm, operation.stepdown_mm,
@@ -293,19 +359,36 @@ class ToolpathDynamicsEngine:
         lead_in = max(0.0, float(getattr(operation, "lead_in_mm", 0.0)))
         lead_out = max(0.0, float(getattr(operation, "lead_out_mm", 0.0)))
         ramp_mode = str(getattr(operation, "ramp_mode", "Plunge"))
-        p0, p1 = loop[0], loop[1]
-        seg_len = max(math.dist(p0, p1), 1e-9)
-        direction = ((p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len)
-        entry = (p0[0] - direction[0] * lead_in, p0[1] - direction[1] * lead_in)
+
+        def entry_for(path):
+            a, b = path[0], path[1]
+            length = max(math.dist(a, b), 1e-9)
+            if undercut:  # sideways from past the edge
+                n = cdir.outward_normal(path, 0, inside)
+                return (a[0] + n[0] * side_out, a[1] + n[1] * side_out)
+            return (a[0] - (b[0] - a[0]) / length * lead_in, a[1] - (b[1] - a[1]) / length * lead_in)
+
+        first_loop = loops[cdir.pass_is_climb(operation.direction, 1, len(depths))]
+        entry = entry_for(first_loop)
         add("rapid", (entry[0], entry[1], safe_z), (entry[0], entry[1], safe_z), rapid_feed, pass_=0)
 
         previous_z = top
         for pass_idx, depth in enumerate(depths, start=1):
             z_pass = top - depth
+            climb = cdir.pass_is_climb(operation.direction, pass_idx, len(depths))
+            loop = loops[climb]
+            p0, p1 = loop[0], loop[1]
+            seg_len = max(math.dist(p0, p1), 1e-9)
+            new_entry = entry_for(loop)
+            if math.dist(new_entry, entry) > 1e-9:  # the direction changed: the entry moved
+                add("rapid", (entry[0], entry[1], retract_z), (new_entry[0], new_entry[1], retract_z), rapid_feed, pass_=pass_idx)
+                entry = new_entry
             add("rapid", (entry[0], entry[1], safe_z if pass_idx == 1 else retract_z), (entry[0], entry[1], retract_z), rapid_feed, pass_=pass_idx)
             start_z = previous_z if ramp_mode != "Plunge" else z_pass
-            add("plunge", (entry[0], entry[1], retract_z), (entry[0], entry[1], start_z), plunge_feed, pass_=pass_idx)
-            if lead_in > 0:
+            descend(entry[0], entry[1], retract_z, start_z, previous_z, pass_=pass_idx)
+            if undercut:
+                add("lead_in", (entry[0], entry[1], start_z), (p0[0], p0[1], start_z), cut_feed, pass_=pass_idx, lateral=True)
+            elif lead_in > 0:
                 add("lead_in", (entry[0], entry[1], start_z), (p0[0], p0[1], start_z), cut_feed * float(self.config.finish_feed_ratio), pass_=pass_idx)
             if ramp_mode != "Plunge" and start_z > z_pass + 1e-9:
                 drop = start_z - z_pass
@@ -333,11 +416,20 @@ class ToolpathDynamicsEngine:
                     "cut", (loop[i][0], loop[i][1], z_pass), (loop[i + 1][0], loop[i + 1][1], z_pass),
                     cut_feed * (0.7 if full_width else 1.0), pass_=pass_idx,
                     direction="full width" if full_width else ("climb" if climb else "conventional"),
+                    climb=climb,
                 )
             end = loop[-1]
+            last_a, last_b = loop[-2], loop[-1]
+            run_on = cdir.overtravel_path(loop, overtravel)
+            for b in run_on:
+                add("cut", (end[0], end[1], z_pass), (b[0], b[1], z_pass), cut_feed, pass_=pass_idx, overtravel=True)
+                last_a, last_b, end = end, b, b
             exit_xy = end
-            if lead_out > 0:
-                last_a, last_b = loop[-2], loop[-1]
+            if undercut:  # sideways past the edge before any retract
+                n = cdir.outward_normal(loop, 0 if run_on else len(loop) - 2, inside)
+                exit_xy = (end[0] + n[0] * side_out, end[1] + n[1] * side_out)
+                add("lead_out", (end[0], end[1], z_pass), (exit_xy[0], exit_xy[1], z_pass), cut_feed, pass_=pass_idx, lateral=True)
+            elif lead_out > 0:
                 length = max(math.dist(last_a, last_b), 1e-9)
                 exit_xy = (end[0] + (last_b[0] - last_a[0]) / length * lead_out, end[1] + (last_b[1] - last_a[1]) / length * lead_out)
                 add("lead_out", (end[0], end[1], z_pass), (exit_xy[0], exit_xy[1], z_pass), cut_feed * float(self.config.finish_feed_ratio), pass_=pass_idx)

@@ -33,6 +33,8 @@ def _emit_setup_operations(
 
     ox, oy, oz = setup.origin_mm
     lines.append(f"(=== SETUP: {setup.name} | Orientation: {setup.orientation} ===)")
+    wcs = str(getattr(setup, "work_offset", "G54") or "G54").upper()
+    lines.append(wcs if wcs in ("G54", "G55", "G56", "G57", "G58", "G59") else "G54")  # v10 Block 3: part zero
     lines.append(
         f"(Setup origin ref: X{fmt(ox)} Y{fmt(oy)} Z{fmt(oz)} | Manual zero at controller)"
     )

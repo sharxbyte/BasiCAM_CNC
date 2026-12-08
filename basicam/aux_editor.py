@@ -89,6 +89,14 @@ class AuxiliariesBox(QGroupBox):
     def __init__(self, parent=None) -> None:
         super().__init__("Auxiliaries (only what this machine has)", parent)
         layout = QVBoxLayout(self)
+        # v10 Block 4: preset holders keep a measured tool length; collets do not
+        self.indexed_box = QCheckBox("Indexed / preset tool holders")
+        self.indexed_box.setToolTip(
+            "On: each tool sits in its own preset holder, so its measured length offset is reused (G43 H<n> where "
+            "the controller supports it). Off (routers, ER collets): the length changes every time the tool is "
+            "clamped, so the Z offset is set at every tool change."
+        )
+        layout.addWidget(self.indexed_box)
         self.rows = {kind: AuxRow(kind) for kind in AUX_KINDS}
         for row in self.rows.values():
             layout.addWidget(row)
@@ -97,6 +105,12 @@ class AuxiliariesBox(QGroupBox):
         by_kind = {o.kind: o for o in outputs or []}
         for kind, row in self.rows.items():
             row.load(by_kind.get(kind))
+
+    def set_indexed_holders(self, on: bool) -> None:
+        self.indexed_box.setChecked(bool(on))
+
+    def indexed_holders(self) -> bool:
+        return self.indexed_box.isChecked()
 
     def outputs(self) -> list[AuxOutput]:
         return [o for o in (row.output() for row in self.rows.values()) if o is not None]

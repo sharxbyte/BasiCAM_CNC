@@ -202,6 +202,8 @@ def _serialize_setups(setups: list[MachiningSetup]) -> list[dict[str, Any]]:
                 ],
                 "work_frame": getattr(setup, "work_frame", None),
                 "work_offset": getattr(setup, "work_offset", "G54"),
+                "part_zero_mpos": list(setup.part_zero_mpos) if getattr(setup, "part_zero_mpos", None) else None,
+                "part_zero_note": getattr(setup, "part_zero_note", ""),
                 "safe_z_mm": float(getattr(setup, "safe_z_mm", 5.0)),
                 "retract_clearance_mm": float(getattr(setup, "retract_clearance_mm", 2.0)),
                 "stock_clearance_mm": float(getattr(setup, "stock_clearance_mm", 1.0)),
@@ -233,6 +235,8 @@ def _with_extras(operation: Operation, raw: dict[str, Any]) -> Operation:
             default = getattr(operation, name)
             value = raw[name]
             setattr(operation, name, type(default)(value) if isinstance(default, (int, float, str, bool)) else value)
+    if "peck" not in raw and float(getattr(operation, "peck_mm", 0.0) or 0.0) > 0:
+        operation.peck = True  # v10 Block 8: saved before the toggle, a peck depth meant pecking
     return operation
 
 
@@ -272,6 +276,8 @@ def _deserialize_setups(raw_setups: list[dict[str, Any]]) -> list[MachiningSetup
                 operations=ops,
                 work_frame=s.get("work_frame") or None,
                 work_offset=str(s.get("work_offset", "G54")),
+                part_zero_mpos=tuple(float(v) for v in s["part_zero_mpos"][:3]) if s.get("part_zero_mpos") else None,
+                part_zero_note=str(s.get("part_zero_note", "") or ""),
                 safe_z_mm=float(s.get("safe_z_mm", 5.0)),
                 retract_clearance_mm=float(s.get("retract_clearance_mm", 2.0)),
                 stock_clearance_mm=float(s.get("stock_clearance_mm", 1.0)),
@@ -534,7 +540,11 @@ class CrashResilientSessionManager:
 
     def mark_clean_exit(self) -> None:
         """Records that the user exited gracefully (saved or intentionally discarded)."""
-        self.clean_exit_flag.write_text(json.dumps({"exited_at": time.time(), "clean": True}), encoding="utf-8")
+        try:
+            self.clean_exit_flag.parent.mkdir(parents=True, exist_ok=True)
+            self.clean_exit_flag.write_text(json.dumps({"exited_at": time.time(), "clean": True}), encoding="utf-8")
+        except OSError:
+            pass  # the cache folder was removed while running: a missing flag only means "offer recovery" next time
 
     def had_unclean_exit(self) -> bool:
         """Returns True if previous session did not exit cleanly and a recoverable last-good backup exists."""

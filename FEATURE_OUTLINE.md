@@ -28,7 +28,7 @@ connection, axis and light-mode colours), and the safety boundaries it keeps.
 
 | Area | Module | What it does |
 |---|---|---|
-| Safety switches | `safety.py` | Gate registry, Settings > Advanced, first-run dialog, Beginner mode |
+| Safety switches | `safety.py`, `first_run.py` | Gate registry, Settings > Advanced, first-run wizard, Beginner mode |
 | Terminal | `terminal.py` | Shared log (rotating file), command validation, paste and history rules |
 | Operation stack | `operation_stack.py` | Drag-to-reorder widgets and renumbering |
 | Colours | `theme.py`, `ui_tips.py` | Colour tokens (red only for errors and keep-out geometry), colour-blind palette, overrides; tool-tip table |

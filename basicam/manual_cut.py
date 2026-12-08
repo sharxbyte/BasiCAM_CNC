@@ -101,12 +101,21 @@ class ManualCutTab(QWidget):
         self._recommend, self._position, self._check, self._run = recommend, position, check, run
         self.relative_zero: tuple[float, float, float] | None = None
         self._red = "#d63333"
-        root = QVBoxLayout(self)
+        # v9 Block 4: two columns (tool and feeds | move and position) so the tab fits the dock unscrolled
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        root = QVBoxLayout()
+        right = QVBoxLayout()
+        outer.addLayout(root, 1)
+        outer.addLayout(right, 1)
 
         setup = QGroupBox("Tool and material")
         form = QFormLayout(setup)
         self.tool_combo = QComboBox()
         self.material_combo = QComboBox()
+        for combo in (self.tool_combo, self.material_combo):  # long names elide instead of widening the tab
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
         form.addRow("Tool", self.tool_combo)
         form.addRow("Material", self.material_combo)
         root.addWidget(setup)
@@ -115,6 +124,7 @@ class ManualCutTab(QWidget):
         grid = QGridLayout(values_box)
         self.value_spins: dict[str, QDoubleSpinBox | QSpinBox] = {}
         self.override_boxes: dict[str, QCheckBox] = {}
+        SHORT = {"feed": "feed", "plunge": "plunge", "rpm": "rpm", "depth": "depth"}
         rows = (("feed", "Feed", " mm/min", 1.0, 20000.0), ("plunge", "Plunge feed", " mm/min", 1.0, 20000.0),
                 ("rpm", "Spindle", " rpm", 0, 60000), ("depth", "Depth per pass", " mm", 0.01, 100.0))
         for row, (key, label, suffix, low, high) in enumerate(rows):
@@ -123,10 +133,11 @@ class ManualCutTab(QWidget):
             if isinstance(spin, QDoubleSpinBox):
                 spin.setDecimals(2 if key == "depth" else 1)
             spin.setSuffix(suffix)
+            spin.setMaximumWidth(120)
             spin.setEnabled(False)
             spin.valueChanged.connect(lambda *_: self.changed.emit())
-            override = QCheckBox(f"Override {label.lower()}")
-            override.setToolTip("Type your own value instead of the one calculated from the tool and material.")
+            override = QCheckBox(f"Override {SHORT[key]}")
+            override.setToolTip(f"Type your own {label.lower()} instead of the one calculated from the tool and material.")
             override.toggled.connect(lambda on, k=key: self._override_toggled(k, on))
             grid.addWidget(QLabel(label), row, 0)
             grid.addWidget(spin, row, 1)
@@ -134,6 +145,8 @@ class ManualCutTab(QWidget):
             self.value_spins[key] = spin
             self.override_boxes[key] = override
         root.addWidget(values_box)
+        root.addStretch(1)
+        root = right
 
         move_box = QGroupBox("Move from the current position")
         move_grid = QGridLayout(move_box)
@@ -172,19 +185,16 @@ class ManualCutTab(QWidget):
         self.relative_home_button = QPushButton("Relative home")
         self.relative_home_button.setToolTip("Move back to the relative zero in one simultaneous move.")
         self.relative_home_button.clicked.connect(self.relative_home)
-        dro.addWidget(self.relative_toggle, 2, 0)
-        dro.addWidget(self.zero_relative_button, 2, 1)
-        dro.addWidget(self.relative_home_button, 2, 2)
-        dro.addWidget(self.relative_label, 3, 0, 1, 3)
+        dro.addWidget(self.relative_toggle, 2, 0, 1, 3)
+        dro.addWidget(self.zero_relative_button, 3, 0)
+        dro.addWidget(self.relative_home_button, 3, 1)
+        dro.addWidget(self.relative_label, 4, 0, 1, 3)
         root.addWidget(dro_box)
 
-        run_row = QHBoxLayout()
-        run_row.addStretch(1)
-        self.run_button = QPushButton("Run move")
+        self.run_button = QPushButton("Run move")  # under the move it runs (v9 Block 4: one row less)
         self.run_button.setObjectName("primaryButton")
         self.run_button.clicked.connect(self.run_move)
-        run_row.addWidget(self.run_button)
-        root.addLayout(run_row)
+        move_grid.addWidget(self.run_button, 4, 1)
         root.addStretch(1)
 
         self.tool_combo.currentIndexChanged.connect(lambda *_: self.recalculate())

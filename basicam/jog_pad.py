@@ -35,7 +35,7 @@ ROTARY_LETTERS = "ABC"
 # v4 Block 5: conservative jog feeds; the host also caps them at half the controller's max rate
 DEFAULT_FEED_XY_MM_MIN = 500.0
 DEFAULT_FEED_Z_MM_MIN = 200.0
-PAD_BUTTON_MIN_PX = 56
+PAD_BUTTON_MIN_PX = 46  # v9 Block 4: compact machine panel (still a large target)
 
 
 def capped_feeds(controller: dict | None, profile_max=None) -> tuple[float, float]:
@@ -52,7 +52,7 @@ def capped_feeds(controller: dict | None, profile_max=None) -> tuple[float, floa
 
 def pad_button_size(metrics) -> int:
     """Side of a square pad button: two text lines ("▼" over "Y+", "X/Y" over "⌂") always fit."""
-    lines = 2 * metrics.lineSpacing() + 16
+    lines = 2 * metrics.lineSpacing() + 12
     widest = max(metrics.horizontalAdvance(text) for text in ("X/Y", "Z−", "Y+", "A+", "▼")) + 20
     return max(PAD_BUTTON_MIN_PX, lines, widest)
 
@@ -210,47 +210,46 @@ class JogPad(QWidget):
         self.extra_box.setSpacing(6)
         root.addLayout(self.extra_box)
 
-        steps = QHBoxLayout()  # v4 Block 4: X, Y and Z steps side by side
-        for axis in "XYZ":
-            steps.addWidget(QLabel(axis))
+        # v9 Block 4: steps and feeds in one column beside the arrows, so the pad is short and narrow
+        settings = QGridLayout()
+        settings.setHorizontalSpacing(4)
+        settings.setVerticalSpacing(2)
+        for row, axis in enumerate("XYZ"):
             combo = AxisIncrement(axis, inches=inches, parse=parse)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(6)
+            combo.setMaximumWidth(105)
+            combo.setToolTip(f"{axis} step for each click")
             combo.changedMm.connect(lambda _v, a=axis: self._increment_changed(a))
-            steps.addWidget(combo, 1)
+            settings.addWidget(QLabel(f"{axis} step"), row, 0)
+            settings.addWidget(combo, row, 1)
             self.increments[axis] = combo
         self.link_xy = QCheckBox("Link X/Y")
         self.link_xy.setChecked(True)
         self.link_xy.setToolTip("Keep the X and Y steps equal.")
         self.link_xy.toggled.connect(lambda on: self._increment_changed("X") if on else self.settingsChanged.emit())
-        steps.addWidget(self.link_xy)
-        root.addLayout(steps)
-
-        feeds = QHBoxLayout()
+        settings.addWidget(self.link_xy, 3, 1)
         unit = "in/min" if inches else "mm/min"
         self.feed_xy = QDoubleSpinBox()
-        self.feed_xy.setRange(1.0, 100000.0)
-        self.feed_xy.setDecimals(1)
-        self.feed_xy.setValue(DEFAULT_FEED_XY_MM_MIN / (MM_PER_IN if inches else 1.0))
-        self.feed_xy.setSuffix(f" {unit}")
         self.feed_z = QDoubleSpinBox()
-        self.feed_z.setRange(1.0, 100000.0)
-        self.feed_z.setDecimals(1)
-        self.feed_z.setValue(DEFAULT_FEED_Z_MM_MIN / (MM_PER_IN if inches else 1.0))
-        self.feed_z.setSuffix(f" {unit}")
-        feeds.addWidget(QLabel("XY feed"))
-        feeds.addWidget(self.feed_xy, 1)
-        feeds.addWidget(QLabel("Z feed"))
-        feeds.addWidget(self.feed_z, 1)
-        self.feed_xy.valueChanged.connect(lambda *_: self.settingsChanged.emit())
-        self.feed_z.valueChanged.connect(lambda *_: self.settingsChanged.emit())
-        root.addLayout(feeds)
-
-        options = QHBoxLayout()
+        for spin, default, name in ((self.feed_xy, DEFAULT_FEED_XY_MM_MIN, "XY"), (self.feed_z, DEFAULT_FEED_Z_MM_MIN, "Z")):
+            spin.setRange(1.0, 100000.0)
+            spin.setDecimals(1 if inches else 0)
+            spin.setValue(default / (MM_PER_IN if inches else 1.0))
+            spin.setToolTip(f"{name} jog feed ({unit})")
+            spin.setMaximumWidth(105)
+            spin.valueChanged.connect(lambda *_: self.settingsChanged.emit())
+        settings.addWidget(QLabel(f"XY {unit}"), 4, 0)
+        settings.addWidget(self.feed_xy, 4, 1)
+        settings.addWidget(QLabel(f"Z {unit}"), 5, 0)
+        settings.addWidget(self.feed_z, 5, 1)
         self.hold_mode = QCheckBox("Hold to move")
         self.hold_mode.setToolTip("Hold an arrow to move, release to stop (uses the controller's jog cancel).")
         self.hold_mode.toggled.connect(lambda *_: self.settingsChanged.emit())
-        options.addWidget(self.hold_mode)
-        options.addStretch(1)  # flip arrows live in the preflight window and the machine settings (v4 Block 4)
-        root.addLayout(options)
+        settings.addWidget(self.hold_mode, 6, 0, 1, 2)
+        settings.setRowStretch(7, 1)
+        pad_row.insertSpacing(1, 10)
+        pad_row.insertLayout(2, settings)
 
         bottom = QHBoxLayout()
         self.readout = QLabel("")
@@ -391,14 +390,27 @@ class JogPad(QWidget):
             ok = allowed and all(a in axes for a in self.arrow_moves[key])
             button.setEnabled(ok)
             button.setToolTip("" if ok or not reason else reason)
+        self._goto_base = {self.zero_button: bool(allowed), self.z_home_button: bool(allowed and "Z" in axes)}
         self.zero_button.setEnabled(allowed)
         self.z_home_button.setEnabled(allowed and "Z" in axes)
-        self.reason.setText("" if allowed else reason)
-        self.reason.setVisible(bool(reason) and not allowed)
-
-    def show_refusal(self, text: str) -> None:
+        # v9 Block 4: the last jog's refusal / note stays until the next jog (this runs on every status poll)
+        text = reason if not allowed else getattr(self, "_note", "")
         self.reason.setText(text)
         self.reason.setVisible(bool(text))
+
+    def show_refusal(self, text: str) -> None:
+        """The last jog's refusal or note; it stays until the next jog."""
+        self._note = text
+        self.reason.setText(text)
+        self.reason.setVisible(bool(text))
+
+    def set_goto_enabled(self, allowed: bool, reason: str = "") -> None:
+        """X/Y ⌂ and Z ⌂ move to absolute positions: they need a verified position (v9 Block 4)."""
+        base = getattr(self, "_goto_base", {})
+        for button in (self.zero_button, self.z_home_button):
+            button.setEnabled(base.get(button, True) and allowed)
+            if not allowed and reason:
+                button.setToolTip(reason)
 
     def set_position(self, text: str) -> None:
         self._position = text
@@ -420,8 +432,8 @@ class JogPad(QWidget):
         return out
 
     def _clicked(self, key: str) -> None:
-        if self.hold_mode.isChecked():
-            return  # handled by press / release
+        if self.hold_mode.isChecked() and len(self.arrow_moves[key]) == 1:
+            return  # handled by press / release; diagonals still step (v9 Block 4: they did nothing before)
         if self.jog_callback is None:
             return
         moves = self.moves_for(key)

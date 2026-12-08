@@ -133,59 +133,6 @@ def apply_first_run_answer(settings, new_user: bool, dont_ask_again: bool) -> No
         settings.setValue(FIRST_RUN_DONT_ASK_KEY, True)
 
 
-class FirstRunDialog(QDialog):
-    """'Are you a new user?' Yes sets Beginner mode; No leaves expert defaults (gates still off)."""
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Welcome to BasiCAM CNC")
-        self.new_user = False
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Are you a new user?"))
-        info = QLabel(
-            "Yes turns on Beginner mode: every warning and confirmation is shown, all safety "
-            "overrides stay off and advanced features are hidden. Machine control stays available. "
-            "You can turn Beginner mode off later in Options > Preferences."
-        )
-        info.setWordWrap(True)
-        layout.addWidget(info)
-        terms = QLabel(
-            "BasiCAM CNC is free for hobby and commercial use (GPL-3.0-or-later). It comes with no "
-            "warranty: you use it at your own risk and must check every toolpath before running it. "
-            "See File > Help > Terms of Use and License."
-        )
-        terms.setWordWrap(True)
-        terms.setObjectName("firstRunTerms")
-        layout.addWidget(terms)
-        self.dont_ask = QCheckBox("Don't ask again")
-        self.dont_ask.setToolTip("Skip this question at the next start-up.")
-        layout.addWidget(self.dont_ask)
-        row = QHBoxLayout()
-        self.yes_button = QPushButton("Yes")
-        self.yes_button.setToolTip("Start in Beginner mode with all warnings on.")
-        self.no_button = QPushButton("No")
-        self.no_button.setToolTip("Start in normal mode; safety overrides stay off until you enable them.")
-        self.yes_button.clicked.connect(lambda: self._answer(True))
-        self.no_button.clicked.connect(lambda: self._answer(False))
-        row.addStretch(1)
-        row.addWidget(self.yes_button)
-        row.addWidget(self.no_button)
-        layout.addLayout(row)
-
-    def _answer(self, new_user: bool) -> None:
-        self.new_user = new_user
-        self.accept()
-
-
-def run_first_run_dialog(settings, parent=None) -> bool:
-    """Show the first-run dialog if needed; returns the Beginner flag now in effect."""
-    if should_show_first_run(settings):
-        dialog = FirstRunDialog(parent)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            apply_first_run_answer(settings, dialog.new_user, dialog.dont_ask.isChecked())
-    return SafetyGates(settings).beginner_mode
-
-
 class AdvancedSettingsDialog(QDialog):
     """One checkbox per gate, each with its warning and an acknowledgement box."""
 

@@ -92,9 +92,12 @@ class ToolTable:
         return table
 
 
-def tool_change_block(changer: ToolChanger, table: ToolTable, tool_name: str, safe_z_mm: float, inches: bool = False) -> list[str]:
+def tool_change_block(changer: ToolChanger, table: ToolTable, tool_name: str, safe_z_mm: float, inches: bool = False,
+                      indexed: bool | None = None) -> list[str]:
     """G-code for one tool change. With an ATC: T<n> M6 (+ G43 H<n>). Without: a guarded
-    pause - spindle off, up to safe Z, M0 with a prompt - then an optional setter probe."""
+    pause - spindle off, up to safe Z, M0 with a prompt - then an optional setter probe.
+    ``indexed`` (v10 Block 4): False = non-indexed holders, the stored length is never reused (no G43);
+    None keeps the changer's own setting."""
     scale = 1.0 / 25.4 if inches else 1.0
     lines = ["M5", f"G53 G0 Z{0.0:.4f}" if changer.automatic else f"G0 Z{safe_z_mm * scale:.4f}"]
     number = table.number_of(tool_name)
@@ -103,7 +106,7 @@ def tool_change_block(changer: ToolChanger, table: ToolTable, tool_name: str, sa
         if not changer.controller_m6:
             lines.append(f"G53 G0 X{x:.4f} Y{y:.4f}")
         lines.append(f"T{number} M6")
-        if changer.length_offsets and changer.length_measure == "table":
+        if changer.length_offsets and changer.length_measure == "table" and indexed is not False:
             lines.append(f"G43 H{number}")
     else:
         lines.append(f"M0 (Change tool: {tool_name})")

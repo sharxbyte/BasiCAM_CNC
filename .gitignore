@@ -9,8 +9,10 @@ OLD_WORKING
 .codemap/
 helpers/
 CLAUDE.md
-
+AGENTS.md
 # Roadmap test programs (local only)
 tests/gui_helpers.py
 tests/test_safety.py
 tests/test_roadmap.py
+tests/test_v10_*.py
+.claudeignore

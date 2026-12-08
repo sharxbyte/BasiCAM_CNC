@@ -1149,13 +1149,57 @@ class SketchWorkflowManager:
                         feat.assigned_setup_color = setup.color
 
 
+CONSTRUCTION_LAYER = "CONSTRUCTION"
+CONSTRUCTION_KINDS = ("Construction line", "Centerline")
+
+
+def is_construction_entity(feat) -> bool:
+    """v10 Block 2: construction lines, guide circles and centrelines are never cut, measured as cut
+    geometry, or exported as geometry (dimensions are not entities at all: they live on their feature)."""
+    return (
+        bool(getattr(feat, "construction", False))
+        or str(getattr(feat, "kind", "")) in CONSTRUCTION_KINDS
+        or str(getattr(feat, "variant", "")) == "Polygon guide"
+    )
+
+
+def dimension_annotations(features) -> list[tuple[list, np.ndarray, str]]:
+    """(segments, label position, text) of every sketch dimension, for the construction layer."""
+    from basicam.sketch_dimensions import label_geometry, label_text
+
+    features = list(features)
+    by_id = {f.feature_id: f for f in features}
+    out = []
+    for feat in features:
+        for dim in getattr(feat, "dimensions", []) or []:
+            targets = list(dim.target_ids or [feat.feature_id])
+            try:
+                segments, label = label_geometry(dim.kind, targets, list(dim.point_refs), dim.label_offset, by_id,
+                                                 getattr(dim, "condition", ""), 0.0)
+            except (IndexError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if label is None:
+                continue
+            out.append((segments, np.asarray(label, dtype=float),
+                        label_text(dim.kind, float(dim.value), bool(dim.driving), "mm")))
+    return out
+
+
 def export_sketches_to_dxf(
     features: Iterable[ParametricSketchFeature],
     output_path: str | Path,
     *,
     include_construction: bool = False,
+    include_dimensions: bool | None = None,
 ) -> int:
-    """Exports sketch features (including projected 3D splines) to an ASCII R12-compatible DXF file."""
+    """Exports sketch features (including projected 3D splines) to an ASCII R12-compatible DXF file.
+
+    v10 Block 2: construction entities and dimensions (extension and dimension lines and the value as
+    TEXT) go only on the CONSTRUCTION layer, never on a geometry layer. ``include_dimensions`` follows
+    ``include_construction`` unless given. The return value counts geometry and construction entities,
+    not dimension annotation."""
+    if include_dimensions is None:
+        include_dimensions = include_construction
     exported_count = 0
     lines: list[str] = [
         "0", "SECTION",
@@ -1170,7 +1214,7 @@ def export_sketches_to_dxf(
         "70", "3",
         "0", "LAYER", "2", "SKETCH_DEFINED", "70", "0", "62", "7", "6", "CONTINUOUS",
         "0", "LAYER", "2", "SKETCH_UNDERDEFINED", "70", "0", "62", "5", "6", "CONTINUOUS",
-        "0", "LAYER", "2", "SKETCH_CONSTRUCTION", "70", "0", "62", "8", "6", "DASHED",
+        "0", "LAYER", "2", CONSTRUCTION_LAYER, "70", "0", "62", "8", "6", "DASHED",
         "0", "ENDTAB",
         "0", "ENDSEC",
         "0", "SECTION",
@@ -1180,14 +1224,15 @@ def export_sketches_to_dxf(
     for feat in features:
         if feat.has_error:
             continue
-        if feat.construction and not include_construction:
+        construction = is_construction_entity(feat)
+        if construction and not include_construction:
             continue
         pts = np.asarray(feat.active_points, dtype=float)
         if pts.size == 0:
             continue
 
-        if feat.construction:
-            layer = "SKETCH_CONSTRUCTION"
+        if construction:
+            layer = CONSTRUCTION_LAYER
         elif feat.state == "defined":
             layer = "SKETCH_DEFINED"
         else:
@@ -1218,6 +1263,20 @@ def export_sketches_to_dxf(
                 ])
                 exported_count += 1
 
+    if include_dimensions:
+        for segments, label, text in dimension_annotations(features):
+            for seg in segments:
+                p1, p2 = np.asarray(seg, dtype=float)[:2]
+                lines.extend([
+                    "0", "LINE", "8", CONSTRUCTION_LAYER,
+                    "10", f"{p1[0]:.6f}", "20", f"{p1[1]:.6f}", "30", f"{p1[2]:.6f}",
+                    "11", f"{p2[0]:.6f}", "21", f"{p2[1]:.6f}", "31", f"{p2[2]:.6f}",
+                ])
+            lines.extend([
+                "0", "TEXT", "8", CONSTRUCTION_LAYER,
+                "10", f"{label[0]:.6f}", "20", f"{label[1]:.6f}", "30", f"{label[2]:.6f}",
+                "40", "2.5", "1", " ".join(str(text).split()),
+            ])
     lines.extend(["0", "ENDSEC", "0", "EOF", ""])
     Path(output_path).write_text("\n".join(lines), encoding="utf-8")
     return exported_count

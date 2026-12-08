@@ -142,6 +142,7 @@ class MachineSetupDialog(QDialog):
 
         self.aux_box = AuxiliariesBox()
         self.aux_box.load(list(machine.aux_outputs or []))
+        self.aux_box.set_indexed_holders(bool(getattr(machine, "indexed_holders", False)))
         layout.addWidget(self.aux_box)
 
         extras = QGroupBox("Probe and tool change")
@@ -225,6 +226,7 @@ class MachineSetupDialog(QDialog):
         machine.spindle_reverse = self.spindle_reverse.isChecked()
         machine.pause_retract_mm = float(self.pause_retract.value())
         machine.aux_outputs = self.aux_box.outputs()
+        machine.indexed_holders = self.aux_box.indexed_holders()
         machine.probe_present = self.probe.isChecked()
         machine.probe_plate_mm = float(self.plate.value())
         machine.tool_change_mode = self.tool_change.currentText()

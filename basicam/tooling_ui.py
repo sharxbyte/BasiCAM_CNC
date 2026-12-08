@@ -194,6 +194,12 @@ class ToolLibraryDialog(QDialog):
         self.spiral_flutes_box.setToolTip("Reamers are straight-fluted; tick for a spiral-flute reamer and set its helix.")
         self.spiral_flutes_box.toggled.connect(lambda *_: (self._apply_type_visibility(), self._update_preview(silent=True)))
         dimensions.addRow("", self.spiral_flutes_box)
+        self.undercut_box = QCheckBox("Undercut (head wider than shank)")
+        self.undercut_box.setToolTip(
+            "Keyseat / T-slot / dovetail style: the cutting head is wider than the neck or shank. Operations "
+            "enter and leave sideways past the part edge, and a stop never lifts Z while it is loaded."
+        )
+        dimensions.addRow("", self.undercut_box)
         self.fields["cutting_length_mm"].valueChanged.connect(self._cutting_length_changed)
         self.fields["shank_diameter_mm"].valueChanged.connect(self._auto_holder)
         self.fields["flute_length_mm"].valueChanged.connect(self._flute_length_changed)
@@ -498,6 +504,7 @@ class ToolLibraryDialog(QDialog):
                 field.setValue(int(value) if key == "flute_count" else float(value) / self._scale(key))
             self._flute_linked = abs(tool.flute_length_mm - tool.cutting_length_mm) < 1e-6
             self.spiral_flutes_box.setChecked(bool(getattr(tool, "spiral_flutes", False)))
+            self.undercut_box.setChecked(bool(getattr(tool, "undercut", False)))
             self._profile_mode = tool.profile_mode
             self._set_profile_table(tool.profile_points)
             index = self.holder_combo.findText(getattr(tool, "holder", "") or "")
@@ -587,6 +594,7 @@ class ToolLibraryDialog(QDialog):
         for key, field in self.fields.items():
             values[key] = int(field.value()) if key == "flute_count" else self._value_mm(key)
         values["spiral_flutes"] = bool(self.spiral_flutes_box.isChecked())
+        values["undercut"] = bool(self.undercut_box.isChecked())
         holder = self._chosen_holder()
         values["holder"] = holder.label if holder is not None else ""
         if holder is not None:  # the collet nut / chuck body is the holder envelope

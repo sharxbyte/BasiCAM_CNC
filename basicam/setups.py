@@ -18,6 +18,8 @@ class MachiningSetup:
     operations: list[Operation] = field(default_factory=list)
     work_frame: dict | None = None  # {"origin", "x_axis", "y_axis", "z_axis"} from Position > Work origin and axes
     work_offset: str = "G54"  # work coordinate system (G54-G59)
+    part_zero_mpos: tuple | None = None  # v10 Block 3: machine coordinates of the part zero (None = not set)
+    part_zero_note: str = ""  # how it was set, e.g. "X centre of two edges, Y edge, Z touch-off"
     safe_z_mm: float = 5.0  # rapid height above the stock top
     retract_clearance_mm: float = 2.0  # retract height above the stock top between passes
     stock_clearance_mm: float = 1.0  # extra margin around the part/stock for toolpaths

@@ -20,6 +20,8 @@ class GrblStatus:
     axis_values: tuple[tuple[str, float], ...] = ()  # every MPos axis by name (X Y Z A B C U V)
     line_number: int | None = None  # Ln: the N number of the block being executed (v5 Block 2)
     accessories: str | None = None  # A: field ("S", "C", "F", "M"); None when the report had no Ov: field
+    spindle_actual_rpm: float | None = None  # v10 Block 10: FS third value (grblHAL with a spindle encoder)
+    spindle_load_pct: float | None = None  # v10 Block 10: Ld: / SL: load or current, where the firmware reports it
 
     def axis(self, name: str) -> float | None:
         return dict(self.axis_values).get(name)
@@ -102,6 +104,8 @@ def parse_grbl_status(line: str, axis_names: str = "XYZABC") -> GrblStatus | Non
     work_offset = None
     line_number = None
     accessories = None
+    actual_rpm = None
+    load = None
     for field in fields[1:]:
         key, separator, value = field.partition(":")
         if not separator:
@@ -121,6 +125,10 @@ def parse_grbl_status(line: str, axis_names: str = "XYZABC") -> GrblStatus | Non
             if len(values) >= 2:
                 feed_rate = _parse_float(values[0])
                 spindle_rpm = _parse_float(values[1])
+            if len(values) >= 3:
+                actual_rpm = _parse_float(values[2])
+        elif key in ("Ld", "SL"):
+            load = _parse_float(value.split(",")[0])
         elif key == "Ln":
             number = _parse_float(value)
             line_number = int(number) if number is not None else None
@@ -129,7 +137,7 @@ def parse_grbl_status(line: str, axis_names: str = "XYZABC") -> GrblStatus | Non
         elif key == "A":
             accessories = value
     return GrblStatus(state, machine_position, work_position, pins, feed_rate, spindle_rpm, work_offset, axis_values,
-                      line_number, accessories)
+                      line_number, accessories, actual_rpm, load)
 
 
 def parse_grbl_capabilities(lines: list[str]) -> GrblCapabilities | None:
@@ -146,13 +154,25 @@ OVERRIDE_BYTES = frozenset(bytes([code]) for code in range(0x90, 0x98))  # GRBL 
 
 
 class GrblController:
-    def __init__(self, port: str, baudrate: int = 115200) -> None:
-        self.port = serial.Serial(
-            port=port,
-            baudrate=baudrate,
-            timeout=0,
-            write_timeout=1,
-        )
+    def __init__(self, port: str, baudrate: int = 115200, reset_on_open: bool = True) -> None:
+        if reset_on_open:
+            self.port = serial.Serial(
+                port=port,
+                baudrate=baudrate,
+                timeout=0,
+                write_timeout=1,
+            )
+        else:
+            # v10 Block 1: DTR/RTS held low while opening, so many Arduino/CH340 boards do not reset
+            self.port = serial.Serial()
+            self.port.port = port
+            self.port.baudrate = baudrate
+            self.port.timeout = 0
+            self.port.write_timeout = 1
+            self.port.dtr = False
+            self.port.rts = False
+            self.port.open()
+        self.reset_on_open = bool(reset_on_open)
         self._receive_buffer = bytearray()
         self._raw_pending = bytearray()  # bytes as received, for wrong-baud detection
         # v5 Block 2: the program pump thread and the window share the port

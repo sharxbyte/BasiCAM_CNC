@@ -138,6 +138,9 @@ def ends_from_homing(home_mpos: dict, settings: dict, travel_mm, axes: str = "XY
 def tool_stick_out(tool) -> float:
     if tool is None:
         return 0.0
+    measured = float(getattr(tool, "stick_out_set_mm", 0.0) or 0.0)  # v10 Block 4
+    if measured > 0.0:
+        return measured
     return max(0.0, float(getattr(tool, "overall_length_mm", 0.0)) - COLLET_GRIP_MM)
 
 
@@ -202,6 +205,7 @@ class MachineProfile:
     tool_table: ToolTable = field(default_factory=ToolTable)
     # v2 Block 12: auxiliary outputs (air, gas, coolant, fluid, water, vacuum, dust, fumes)
     aux_outputs: list[AuxOutput] = field(default_factory=list)
+    indexed_holders: bool = False  # v10 Block 4: preset holders keep their measured length between changes
     # v2 Block 13: lasers with fast beam gating (shutter / fly cut) may flash-cut rows of features
     fast_beam_gating: bool = False
     gate_method: str = "M4 S0"  # "shutter", "fast PWM / gate" or "M4 S0" between features
@@ -332,6 +336,8 @@ class MachineProfile:
         values["keep_out_zones"] = [KeepOutZone.from_dict(z) for z in data.get("keep_out_zones", [])]
         values["axes"] = [AxisSpec.from_dict(a) for a in data.get("axes", []) or []]
         values["tool_changer"] = ToolChanger.from_dict(data.get("tool_changer"))
+        if "indexed_holders" not in data:  # v10 Block 4: an ATC machine saved before v10 keeps its G43
+            values["indexed_holders"] = bool(values["tool_changer"].automatic)
         values["aux_outputs"] = [AuxOutput.from_dict(a) for a in data.get("aux_outputs", []) or []]
         values["rotary_devices"] = [RotaryDevice.from_dict(r) for r in data.get("rotary_devices", []) or []]
         values["bar_feed"] = BarFeed.from_dict(data.get("bar_feed"))
@@ -798,6 +804,7 @@ class MachinesTab(QWidget):
         self.spindle_spinup.setValue(float(getattr(m, "spindle_spinup_s", 2.0)))
         self.pause_retract.setValue(float(getattr(m, "pause_retract_mm", 5.0)))
         self.aux_box.load(list(getattr(m, "aux_outputs", []) or []))
+        self.aux_box.set_indexed_holders(bool(getattr(m, "indexed_holders", False)))
         self.probe.setChecked(m.probe_present)
         self.tool_change.setCurrentText(m.tool_change_mode)
         self.notes.setPlainText(m.notes)
@@ -891,6 +898,7 @@ class MachinesTab(QWidget):
         m.spindle_spinup_s = self.spindle_spinup.value()
         m.pause_retract_mm = self.pause_retract.value()
         m.aux_outputs = self.aux_box.outputs()
+        m.indexed_holders = self.aux_box.indexed_holders()
         m.probe_present = self.probe.isChecked()
         m.tool_change_mode = self.tool_change.currentText()
         m.notes = self.notes.toPlainText()
@@ -1052,18 +1060,25 @@ class SoftLimitWizard(QDialog):
 
 
 class PreflightDialog(QDialog):
-    """Check that each axis moves freely and the workspace is clear; motion stays disabled until all are ticked."""
+    """The preflight checklist (v9 Block 4 rewrite). Each item is ticked by the owner once it has been seen
+    to work; the jogs, spindle and actions that prove them are the host's control strip and jog pad beside
+    this checklist, and they are never blocked by the checklist itself.
+
+    * An axis tick is offered once that axis has been jogged here (or homing proved it moves).
+    * The spindle tick is offered once the spindle has been switched on and off again (the toggle),
+      a laser's once it has test-fired; a spindle switched by hand is ticked directly.
+    * The probe tick once the probe input has been seen on and then off.
+    * An alarm does not clear the ticks: Reset / Unlock and carry on.
+    """
 
     def __init__(self, machine: MachineProfile | None, axes: str = "XYZ", parent=None, pad=None,
                  actions: dict | None = None, kill=None, flips: dict | None = None, on_flip=None,
                  spindle_test=None, spindle_kind: str = "", embedded: bool = False, on_complete=None,
                  on_restart=None, on_probe_change=None) -> None:
-        """``pad``: the host's jog pad (preflight jogs); ``actions``: home / unlock / hold callables;
-        ``kill``: the kill sequence, shown as this window's one KILL at its bottom right (v4 Block 3).
-        With a pad, the ticks are offered once the machine position is verified (homing proves the axes
-        move; v4 Block 1), see ``update_status(verified=...)``."""
+        """``pad``: the host's preflight jog pad (kept as ``self.pad``; the host lays it out). ``actions`` /
+        ``kill`` / ``spindle_test``: accepted for older callers; the host's control strip has them now."""
         super().__init__(parent)
-        self.embedded = embedded  # v6 Block 2: shown inside the machine panel's Preflight tab
+        self.embedded = embedded
         if embedded:
             self.setWindowFlags(Qt.WindowType.Widget)
         self.on_complete = on_complete
@@ -1075,25 +1090,26 @@ class PreflightDialog(QDialog):
         self.machine = machine
         self.wants_soft_limit_setup = False
         self.pad = pad
+        self.gated = bool(embedded or pad is not None)  # ticks wait for proof only when hosted beside controls
+        self.verified = False
         self.moved: dict[str, set[int]] = {a: set() for a in axes}
+        self.action_buttons: dict[str, QPushButton] = {}
+        self.kill_button = None
+        self.spindle_test_button = None
         layout = QVBoxLayout(self)
-        intro = QLabel(
-            "Jog each axis a short way to check that it moves freely, and look at the machine to make sure "
-            "the workspace is clear. Tick each item when done; until then only the jogs in this "
-            + ("tab" if embedded else "window") + " work."
-        )
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        grid = QGridLayout()
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+        self.setToolTip("Jog each axis and switch the spindle on and off with the controls beside this list, "
+                        "look at the machine, then tick each item.")
+        grid = QGridLayout()  # axes on the left, workspace and spindle on the right (short, for the dock)
+        grid.setVerticalSpacing(2)
+        grid.setHorizontalSpacing(8)
         self.boxes: dict[str, QCheckBox] = {}
         self.position_labels: dict[str, QLabel] = {}
         self.pin_labels: dict[str, QLabel] = {}
         for row, axis in enumerate(axes):
             box = QCheckBox(f"{axis} moves freely")
             box.toggled.connect(self._update)
-            if pad is not None:
-                box.setEnabled(False)
-                box.setToolTip("Home the machine (or verify its position) first.")
             self.position_labels[axis] = QLabel("-")
             self.pin_labels[axis] = QLabel("")
             grid.addWidget(box, row, 0)
@@ -1102,63 +1118,40 @@ class PreflightDialog(QDialog):
             self.boxes[axis] = box
         workspace = QCheckBox("Workspace is clear")
         workspace.toggled.connect(self._update)
-        if pad is not None:
-            workspace.setEnabled(False)
-        grid.addWidget(workspace, len(axes), 0)
+        grid.addWidget(workspace, 0, 3)
         self.boxes["workspace"] = workspace
-        # v4 Block 6: spindle test ("spindle": the controller switches it; "manual": by hand; "laser")
         self.spindle_kind = spindle_kind
-        self._spindle_tested = spindle_kind == "manual"
-        self.spindle_test_button = None
+        self._spindle_tested = spindle_kind == "manual" or not self.gated
+        self._spindle_seen_on = False
         if spindle_kind:
-            text = {"laser": "Laser test fire done", "manual": "Spindle runs and stops (switched by hand)"}.get(
+            text = {"laser": "Laser test fire works", "manual": "Spindle runs and stops (switched by hand)"}.get(
                 spindle_kind, "Spindle runs and stops")
             spindle_box = QCheckBox(text)
             spindle_box.toggled.connect(self._update)
-            spindle_box.setEnabled(False)
-            grid.addWidget(spindle_box, len(axes) + 1, 0)
+            grid.addWidget(spindle_box, 1, 3)
             self.boxes["spindle"] = spindle_box
-            if spindle_test is not None and spindle_kind in ("spindle", "laser"):
-                label = "Laser test fire" if spindle_kind == "laser" else "Spindle test (3 s, low speed)"
-                self.spindle_test_button = QPushButton(label)
-                self.spindle_test_button.setAutoDefault(False)
-                self.spindle_test_button.clicked.connect(lambda *_: spindle_test())
-                grid.addWidget(self.spindle_test_button, len(axes) + 1, 1, 1, 2)
         layout.addLayout(grid)
         self._build_probe_section(layout, machine)
-        self.action_buttons: dict[str, QPushButton] = {}
-        if actions:
-            row = QHBoxLayout()
-            for key, text in (("home", "Home"), ("unlock", "Unlock ($X)"), ("hold", "Feed hold")):
-                if key not in actions:
-                    continue
-                button = QPushButton(text)
-                button.setAutoDefault(False)
-                button.clicked.connect(lambda _c=False, f=actions[key]: f())
-                row.addWidget(button)
-                self.action_buttons[key] = button
-            layout.addLayout(row)
-        if pad is not None:
-            layout.addWidget(pad, 1)
         self.flip_boxes: dict[str, QCheckBox] = {}
+        flip_row = QHBoxLayout()
         if on_flip is not None:  # v4 Block 4: check the directions here; saved on the machine
-            flip_row = QHBoxLayout()
-            flip_row.addWidget(QLabel("If an arrow moves the wrong way:"))
+            flip_row.addWidget(QLabel("Wrong way?"))
             for axis in ("X", "Y"):
-                box = QCheckBox(f"Flip {axis} arrows")
+                box = QCheckBox(f"Flip {axis}")
                 box.setChecked(bool((flips or {}).get(axis, False)))
+                box.setToolTip(f"Swap the {axis} arrows if they move the machine the wrong way (saved on the machine).")
                 box.toggled.connect(lambda on, a=axis: on_flip(a, on))
                 flip_row.addWidget(box)
                 self.flip_boxes[axis] = box
-            flip_row.addStretch(1)
-            layout.addLayout(flip_row)
-        self.soft_hint = QLabel("")
-        self.soft_hint.setWordWrap(True)
-        layout.addWidget(self.soft_hint)
-        self.setup_soft = QCheckBox("Set up soft limits after this")
-        layout.addWidget(self.setup_soft)
+        self.setup_soft = QCheckBox("Then set up soft limits")
+        flip_row.addStretch(1)
+        flip_row.addWidget(self.setup_soft)
+        layout.addLayout(flip_row)
+        self.soft_hint = QLabel("")  # the reason, as the check box's tool tip (kept for callers)
+        self.soft_hint.hide()
         if machine is None or not machine.has_soft_limits():
-            self.soft_hint.setText("No soft limits are set for this machine. Setting them is recommended.")
+            self.soft_hint.setText("No soft limits are set for this machine; setting them is recommended.")
+            self.setup_soft.setToolTip(self.soft_hint.text())
             self.setup_soft.setChecked(True)
         else:
             self.setup_soft.hide()
@@ -1170,7 +1163,6 @@ class PreflightDialog(QDialog):
             self.buttons.rejected.connect(lambda: self.on_restart() if self.on_restart else None)
         else:
             self.buttons.rejected.connect(self.reject)
-        self.kill_button = None
         if kill is not None:
             from basicam.kill_button import KillButton, add_bottom_right
 
@@ -1178,6 +1170,7 @@ class PreflightDialog(QDialog):
             add_bottom_right(layout, self.kill_button, self.buttons)
         else:
             layout.addWidget(self.buttons)
+        self._refresh_offers()
         self._update()
 
     def is_complete(self) -> bool:
@@ -1192,36 +1185,39 @@ class PreflightDialog(QDialog):
     def _build_probe_section(self, layout, machine) -> None:
         box = QGroupBox("Z probe / touch plate")
         form = QGridLayout(box)
-        self.probe_present = QCheckBox("Z probe / touch plate present")
+        form.setContentsMargins(6, 2, 6, 2)
+        form.setVerticalSpacing(2)
+        self.probe_present = QCheckBox("Present")
+        self.probe_present.setToolTip("Tick if this machine has a Z probe or touch plate.")
         self.probe_present.setChecked(bool(getattr(machine, "probe_present", False)))
-        form.addWidget(self.probe_present, 0, 0, 1, 3)
-        form.addWidget(QLabel("Plate height"), 1, 0)
+        form.addWidget(self.probe_present, 0, 0)
         self.plate_height = QDoubleSpinBox()
         self.plate_height.setDecimals(4)
         self.plate_height.setRange(0.0, 100.0)
-        form.addWidget(self.plate_height, 1, 1)
+        self.plate_height.setToolTip("Plate height")
+        form.addWidget(self.plate_height, 0, 1)
         self.plate_unit = QPushButton("mm")
         self.plate_unit.setCheckable(True)
+        self.plate_unit.setAutoDefault(False)
         self.plate_unit.setToolTip("Show the plate height in millimetres or inches.")
-        form.addWidget(self.plate_unit, 1, 2)
-        self.probe_help = QLabel("Test: stop (clamp) the spindle, then touch the tip of the bit with the contact plate. "
-                                 "The probe input must turn on, and off again when you lift the plate.")
+        form.addWidget(self.plate_unit, 0, 2)
+        self.probe_help = QLabel("Stop the spindle, touch the plate to the bit, then lift it.")
         self.probe_help.setWordWrap(True)
-        form.addWidget(self.probe_help, 2, 0, 1, 3)
+        self.probe_help.setObjectName("mutedText")
+        form.addWidget(self.probe_help, 1, 0, 1, 3)
         self.probe_state = QLabel("Probe input: off")
-        form.addWidget(self.probe_state, 3, 0, 1, 2)
+        form.addWidget(self.probe_state, 2, 0)
         self.probe_box = QCheckBox("Probe input turns on and off")
         self.probe_box.setEnabled(False)
         self.probe_box.setToolTip("Touch the plate to the bit (input on), then lift it (input off).")
         self.probe_box.toggled.connect(self._update)
-        form.addWidget(self.probe_box, 4, 0, 1, 3)
+        form.addWidget(self.probe_box, 2, 1, 1, 2)
         self.boxes["probe"] = self.probe_box
         layout.addWidget(box)
         self._probe_seen_on = False
         self._probe_seen_off = False
         self._spindle_on = False
-        plate_mm = float(getattr(machine, "probe_plate_mm", 0.0) or 0.0)
-        self._plate_mm = plate_mm
+        self._plate_mm = float(getattr(machine, "probe_plate_mm", 0.0) or 0.0)
         self.plate_unit.setChecked(str(getattr(machine, "probe_unit", "mm")) == "in")
         self._show_plate()
         self.probe_present.toggled.connect(self._probe_settings_changed)
@@ -1268,43 +1264,60 @@ class PreflightDialog(QDialog):
         self.probe_box.setEnabled(ready)
         self.probe_box.setToolTip("" if ready else "Touch the plate to the bit (input on), then lift it (input off).")
 
+    # ------------------------------------------------------------ what the host reports
     def note_move(self, axis: str, sign: int) -> None:
-        """A preflight jog was sent (recorded only; the ticks no longer wait for it)."""
+        """A jog of ``axis`` was sent from the preflight controls: its tick is offered."""
         axis = axis.upper()
         if axis in self.moved:
             self.moved[axis].add(1 if sign > 0 else -1)
+        self._refresh_offers()
+
+    def note_spindle(self, running: bool) -> None:
+        """The spindle state from the controller: on, then off again, offers the spindle tick."""
+        if self.spindle_kind != "spindle":
+            return
+        if running:
+            self._spindle_seen_on = True
+        elif self._spindle_seen_on and not self._spindle_tested:
+            self._spindle_tested = True
+            self._refresh_offers()
 
     def set_verified(self, verified: bool) -> None:
-        """Ticks are offered once the position is verified; an alarm (unverified) clears them. The
-        spindle tick also waits for the spindle test (v4 Block 6)."""
-        for key, box in self.boxes.items():
-            if key == "probe":
-                continue  # offered by the probe test itself, homed or not
-            if not verified and box.isChecked():
-                box.setChecked(False)
-            offered = bool(verified) and (key != "spindle" or self._spindle_tested)
-            box.setEnabled(offered)
-            box.setToolTip("" if offered else ("Run the spindle test first." if verified and key == "spindle"
-                                               else "Home the machine (or verify its position) first."))
-        if self.spindle_test_button is not None:
-            self.spindle_test_button.setEnabled(bool(verified))
+        """Homing (or Verify position) proves every axis moves; losing it later clears nothing."""
+        if verified and not self.verified:
+            self.verified = True
+            self._refresh_offers()
 
     def spindle_test_done(self) -> None:
-        """The spindle test ran (spindle started and stopped, or the laser test-fired)."""
+        """The spindle ran and stopped, or the laser test-fired."""
         self._spindle_tested = True
-        box = self.boxes.get("spindle")
-        if box is not None:
-            box.setEnabled(True)
-            box.setToolTip("")
+        self._refresh_offers()
+
+    def _refresh_offers(self) -> None:
+        for key, box in self.boxes.items():
+            if key == "probe":
+                continue  # offered by the probe test itself
+            if key == "workspace" or not self.gated:
+                offered, tip = True, ""
+            elif key == "spindle":
+                offered = self._spindle_tested
+                tip = "" if offered else ("Test fire the laser first." if self.spindle_kind == "laser"
+                                          else "Switch the spindle on, then off, first.")
+            else:
+                offered = self.verified or bool(self.moved.get(key))
+                tip = "" if offered else f"Jog {key} first (or Home)."
+            box.setEnabled(offered)
+            box.setToolTip(tip)
 
     def update_status(self, positions: dict, pins: str = "", enabled: dict | None = None,
                       verified: bool | None = None, connected: bool | None = None, spindle_on: bool = False) -> None:
-        """Live machine position and limit inputs per axis; which action buttons may be pressed."""
+        """Live machine position and limit inputs per axis, the spindle and probe states."""
         self._update_probe(pins, spindle_on)
+        self.note_spindle(spindle_on)
         if connected is not None and self.kill_button is not None:
             self.kill_button.setEnabled(bool(connected))
-        if verified is not None and self.pad is not None:
-            self.set_verified(verified)
+        if verified:
+            self.set_verified(True)
         for axis, label in self.position_labels.items():
             value = positions.get(axis)
             label.setText("-" if value is None else f"{value:.3f}")

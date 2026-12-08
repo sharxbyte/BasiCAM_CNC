@@ -106,6 +106,12 @@ class ToolDefinition:
     helix_angle_deg: float = 30.0
     profile_mode: str = "generated"  # "generated" from the dimensions, or "custom" (edited points)
     spiral_flutes: bool = False  # v7 Block 5: reamers are straight-fluted unless this is on
+    # v10 Block 4: the tool offset table
+    tool_number: int = 0  # T / H number (0 = not numbered)
+    wear_offset_mm: float = 0.0  # diameter wear: added to the diameter for cutter compensation and toolpaths
+    stick_out_set_mm: float = 0.0  # measured length out of the collet / holder (0 = overall length - grip)
+    length_offset_mm: float | None = None  # measured Z length offset; None = blank, measure at the tool change
+    undercut: bool = False  # v10 Block 9: head wider than the neck / shank (keyseat...): exits sideways only
 
     def __post_init__(self) -> None:
         if self.tool_type == "Custom":
@@ -129,6 +135,7 @@ class ToolDefinition:
         values.setdefault("tool_type", "End mill")
         values["tool_type"] = LEGACY_TYPES.get(values["tool_type"], values["tool_type"])  # v7 Block 5
         values["profile_points"] = [tuple(point) for point in values.get("profile_points", [])]
+        values["length_offset_mm"] = parse_length_offset(values.get("length_offset_mm"))
         if "profile_mode" not in values and values["profile_points"]:
             # Tools saved before v3: a profile the owner edited stays as a custom profile; an
             # untouched default profile is regenerated from the dimensions.
@@ -143,8 +150,105 @@ class ToolDefinition:
 
     @property
     def stick_out_mm(self) -> float:
-        """Length out of the collet: overall length minus the 12 mm held in the collet."""
+        """Length out of the collet: the measured stick-out when set (v10 Block 4), else the overall length
+        minus the 12 mm held in the collet."""
+        if float(self.stick_out_set_mm or 0.0) > 0.0:
+            return float(self.stick_out_set_mm)
         return max(0.0, float(self.overall_length_mm) - COLLET_GRIP_MM)
+
+    @property
+    def is_undercut(self) -> bool:
+        """T-slot / dovetail cutters, or any tool marked undercut: it cannot retract inside material."""
+        from basicam.cut_direction import is_undercut_tool
+
+        return is_undercut_tool(self)
+
+    @property
+    def effective_diameter_mm(self) -> float:
+        """Diameter plus its wear offset: what cutter compensation and the toolpath radius use."""
+        return max(0.0, float(self.diameter_mm) + float(self.wear_offset_mm or 0.0))
+
+
+def parse_length_offset(value) -> float | None:
+    """A blank length offset stays blank (None): it is never turned into 0."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def length_offset_for_change(tool, indexed_holders: bool) -> float | None:
+    """The length offset a tool change may reuse: only with indexed / preset holders and a measured value.
+    None means the Z offset must be set at this tool change (v10 Blocks 4-5)."""
+    if not indexed_holders or tool is None:
+        return None
+    return parse_length_offset(getattr(tool, "length_offset_mm", None))
+
+
+def stick_out_warning(tool, depth_mm: float, clearance_mm: float = 2.0) -> str:
+    """'' when the tool sticks out far enough for the cut depth plus clearance, else why not."""
+    if tool is None:
+        return ""
+    stick = float(getattr(tool, "stick_out_mm", 0.0) or 0.0)
+    need = float(depth_mm or 0.0) + float(clearance_mm)
+    if stick <= 0.0 or depth_mm <= 0.0 or stick >= need:
+        return ""
+    return (f"{tool.name}: sticks out {stick:.1f} mm, less than the cut depth {float(depth_mm):.1f} mm plus "
+            f"{float(clearance_mm):.1f} mm clearance: the holder would hit the work.")
+
+
+OFFSET_COLUMNS = ("T", "Tool", "Diameter", "Wear (dia)", "Stick-out", "Length (Z)")
+
+
+def offset_row(tool) -> list[str]:
+    """One offset-table row as text; a blank length stays blank."""
+    length = parse_length_offset(getattr(tool, "length_offset_mm", None))
+    return [
+        str(int(getattr(tool, "tool_number", 0) or 0) or ""),
+        str(tool.name),
+        f"{float(tool.diameter_mm):.3f}",
+        f"{float(getattr(tool, 'wear_offset_mm', 0.0) or 0.0):+.3f}",
+        f"{float(tool.stick_out_mm):.2f}",
+        "" if length is None else f"{length:.3f}",
+    ]
+
+
+def offsets_dict(tools) -> dict:
+    """{tool name: offsets} for the project bundle."""
+    return {
+        str(t.name): {
+            "tool_number": int(getattr(t, "tool_number", 0) or 0),
+            "wear_offset_mm": float(getattr(t, "wear_offset_mm", 0.0) or 0.0),
+            "stick_out_set_mm": float(getattr(t, "stick_out_set_mm", 0.0) or 0.0),
+            "length_offset_mm": parse_length_offset(getattr(t, "length_offset_mm", None)),
+        }
+        for t in tools or []
+    }
+
+
+def apply_offsets(tools, saved: dict | None) -> int:
+    """Put saved offsets back on the inventory tools with the same name; returns how many matched."""
+    count = 0
+    for tool in tools or []:
+        data = (saved or {}).get(str(tool.name))
+        if not isinstance(data, dict):
+            continue
+        tool.tool_number = int(data.get("tool_number", 0) or 0)
+        tool.wear_offset_mm = float(data.get("wear_offset_mm", 0.0) or 0.0)
+        tool.stick_out_set_mm = float(data.get("stick_out_set_mm", 0.0) or 0.0)
+        tool.length_offset_mm = parse_length_offset(data.get("length_offset_mm"))
+        count += 1
+    return count
 
 
 SHANK_CHAMFER_DEG = 30.0  # step between neck / flutes and the shank

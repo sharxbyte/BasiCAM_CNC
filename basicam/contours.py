@@ -16,6 +16,7 @@ from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import linemerge, polygonize, unary_union
 
 from basicam.sketch_solver import plane_for, reference_points
+from basicam.sketch_workflow import is_construction_entity
 
 GAP_TOLERANCE_MM = 0.01
 GAP_SEARCH_MM = 1.0  # an end this close to another (but not on it) is a gap, not an open end
@@ -49,7 +50,7 @@ def _polyline_uv(feat, plane) -> list[tuple[float, float]]:
 
 
 def _cuttable(features):
-    return [f for f in features if not f.construction and f.kind != "Point" and len(f.points) >= 2]
+    return [f for f in features if not is_construction_entity(f) and f.kind != "Point" and len(f.points) >= 2]
 
 
 def build_contours(features: list) -> SketchContours:
@@ -64,7 +65,7 @@ def build_contours(features: list) -> SketchContours:
             lines.append(LineString(uv))
             owners.append(feat.feature_id)
     for feat in features:
-        if feat.construction:
+        if is_construction_entity(feat):
             continue
         if feat.kind == "Point":
             result.points.append((np.asarray(feat.points[0], dtype=float), feat.feature_id))

@@ -41,7 +41,8 @@ class ProgramPump:
     """
 
     def __init__(self, controller, lines: list[str], prepare: Callable[[str], str] | None = None,
-                 first_number: int = 1, start_index: int = 0, poll_s: float = 0.002) -> None:
+                 first_number: int = 1, start_index: int = 0, poll_s: float = 0.002,
+                 gate: Callable[[int, str], bool] | None = None) -> None:
         self.controller = controller
         self.lines = list(lines)
         self.prepare = prepare or (lambda code: code)
@@ -56,6 +57,12 @@ class ProgramPump:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.sent_numbers: dict[int, int] = {}  # N number -> line index
+        # v10 Blocks 5 and 7: ``gate(index, raw line)`` True holds the stream *before* that line until
+        # release(); it runs on the pump thread and must only read state
+        self.gate = gate
+        self.held_at: int | None = None
+        self._released: int | None = None
+        self._skip: int | None = None
 
     # -------------------------------------------------------------- control
     def start(self) -> None:
@@ -80,6 +87,15 @@ class ProgramPump:
         if number is None:
             return None
         return self.sent_numbers.get(int(number))
+
+    def release(self, skip: bool = False) -> None:
+        """Lift a gate hold: send the held line (or skip it, e.g. an M0 the tool-change dialog replaced)."""
+        held = self.held_at
+        if held is None:
+            return
+        self._released = held
+        self._skip = held if skip else None
+        self.held_at = None
 
     # -------------------------------------------------------------- window side
     def drain_received(self) -> list[str]:
@@ -116,6 +132,14 @@ class ProgramPump:
             return
         while self.index < len(self.lines):
             code = code_of(self.lines[self.index])
+            if code and self._skip == self.index:
+                self._skip = self._released = None
+                self.index += 1
+                continue
+            if code and self.gate is not None and self._released != self.index:
+                if self.held_at == self.index or self.gate(self.index, self.lines[self.index]):
+                    self.held_at = self.index
+                    return
             if code:
                 number = self.first_number + self.index
                 text = numbered(self.prepare(code), number)
@@ -127,6 +151,7 @@ class ProgramPump:
                     self._stop.set()
                     return
                 self.sent_numbers[number] = self.index
+                self._released = None
                 self._sent.put((self.index, text))
                 self.waiting = True
                 return
