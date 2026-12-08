@@ -6,8 +6,10 @@ reports one. Controllers that report neither are "Not supported by this controll
 
 While a cutting move runs, the monitor learns a baseline load per operation (and the programmed speed is the
 reference for the actual speed). It raises an alarm when, during a cut,
-- the load drops suddenly to near no-load (the tool probably broke and is no longer cutting), or
+- the load drops suddenly to near no-load (the tool probably broke and is no longer cutting),
+- the load spikes well above the baseline (the tool is binding or overloaded), or
 - the actual speed collapses well below the programmed speed (a stall).
+The window then stops feed and spindle (see spindle_load_ui).
 It never fires during rapids, while learning, or when the alarm is off (the default).
 """
 
@@ -19,6 +21,8 @@ SENSITIVITIES = ("Low", "Medium", "High")
 # (load drop: fraction of the baseline that counts as "near no-load", stall: fraction of programmed rpm,
 #  reports in a row needed to fire)
 THRESHOLDS = {"Low": (0.15, 0.50, 4), "Medium": (0.25, 0.65, 3), "High": (0.40, 0.80, 2)}
+SPIKE = {"Low": 2.2, "Medium": 1.8, "High": 1.5}  # load above baseline x this = binding / overload
+BOUND_TOOL = "Possible bound or overloaded tool"
 LEARN_SAMPLES = 5  # cutting reports before the baseline is trusted
 MIN_BASELINE_LOAD = 2.0  # a baseline below this (%) is too close to no-load to tell a broken tool from air
 SUPPORT_AFTER = 3  # status reports without any feedback before the controller counts as unsupported
@@ -108,6 +112,9 @@ class SpindleMonitor:
                     floor = max(floor, self.idle_load + (base.value - self.idle_load) * drop_ratio)
                 if float(load) <= floor:
                     reason = (f"{BROKEN_TOOL}: spindle load fell to {float(load):.0f} % from about {base.value:.0f} % "
+                              "during a cut.")
+                elif float(load) >= base.value * SPIKE.get(self.sensitivity, SPIKE["Medium"]):
+                    reason = (f"{BOUND_TOOL}: spindle load rose to {float(load):.0f} % from about {base.value:.0f} % "
                               "during a cut.")
             if not reason:
                 base.total += float(load)

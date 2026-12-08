@@ -1,20 +1,25 @@
 """v10 Block 10: Run tab > Broken-tool alarm (spindle load monitoring).
 
 Off by default. When the controller reports spindle feedback and the alarm is on, a sudden load drop to near
-no-load, or a collapse of the actual speed, during a cutting move sends a feed hold (the spindle is left as it
-is) and shows "Possible broken tool". Controllers without feedback show "Not supported by this controller".
+no-load, a load spike (binding) or a collapse of the actual speed during a cutting move stops feed AND spindle:
+a bound tool that keeps turning can friction-weld its shank into the collet. Sequence: feed hold (!) at once;
+at Hold:0 the real-time spindle stop (0x9E); if the spindle is not confirmed stopped within
+SPINDLE_STOP_TIMEOUT_S, a soft reset (Ctrl-X), which stops everything. Z is never lifted (the tool may be
+bound or broken in the cut). Controllers without feedback show "Not supported by this controller".
 """
 
 from __future__ import annotations
 
 import re
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout
 
 from basicam.program_pump import code_of
 from basicam.spindle_monitor import SENSITIVITIES, SpindleMonitor
 
 ALARM_KEY = "machine/broken_tool_alarm"
+SPINDLE_STOP_TIMEOUT_S = 1.5  # feed hold + spindle stop must be confirmed by then, else soft reset
 SENSITIVITY_KEY = "machine/broken_tool_sensitivity"
 _MOTION = re.compile(r"\bG0*([0-3])(?![0-9.])", re.IGNORECASE)
 _OPERATION = re.compile(r"Operation:\s*(.+?)(?:\s*·\s*Tool:.*)?\s*\)?\s*$")
@@ -127,6 +132,9 @@ class SpindleLoadMixin:
         return feed_move_at(lines, self._spindle_position())
 
     def _spindle_status(self, status) -> None:
+        if getattr(self, "_spindle_stop_stage", ""):
+            self._advance_spindle_stop(status)
+            return
         monitor = self._spindle()
         cutting = self._spindle_cutting(status)
         operation = operation_at(list(getattr(self, "stream_lines", []) or []), self._spindle_position()) if cutting else ""
@@ -138,11 +146,47 @@ class SpindleLoadMixin:
             self._refresh_spindle_load()
 
     def _spindle_alarm(self, reason: str) -> None:
-        """Feed hold; the spindle is left as it is so the user can look before deciding."""
-        self._send_realtime(b"!", "Feed hold (!): possible broken tool")
-        self.terminal_core.log("error", f"{reason} Feed hold sent; the spindle was left running. Check the tool, "
-                                        "then Resume or Stop.")
+        """Stop feed and spindle: feed hold now, spindle stop at Hold:0, soft reset if not confirmed in time."""
+        self._send_realtime(b"!", "Feed hold (!): spindle load alarm")
+        self._spindle_stop_stage = "holding"
+        self._spindle_stop_deadline = self._clock() + SPINDLE_STOP_TIMEOUT_S
+        self._spindle_stop_reason = reason
+        QTimer.singleShot(int(SPINDLE_STOP_TIMEOUT_S * 1000) + 200, self._spindle_stop_timeout)  # even without reports
+        self.terminal_core.log("error", f"{reason} Stopping feed and spindle.")
         self.statusBar().showMessage(reason, 20000)
+        self._refresh_spindle_load()
+
+    def _advance_spindle_stop(self, status) -> None:
+        stage = getattr(self, "_spindle_stop_stage", "")
+        state = str(getattr(status, "state", "")).casefold()
+        if stage == "holding" and state == "hold:0":
+            self._send_realtime(b"\x9e", "Spindle stop (load alarm)")
+            self._spindle_stop_stage = "spindle"
+        elif stage == "spindle" and (status.spindle_off_confirmed() or
+                                     (getattr(status, "spindle_actual_rpm", None) is not None
+                                      and float(status.spindle_actual_rpm) <= 0.0)):
+            self._spindle_stop_done("Feed held and spindle stopped. Z was not lifted. Check the tool, then Stop "
+                                    "(or Resume: the spindle restarts first).")
+            return
+        self._spindle_stop_timeout()
+
+    def _spindle_stop_timeout(self) -> None:
+        if getattr(self, "_spindle_stop_stage", "") and self._clock() > getattr(self, "_spindle_stop_deadline", 0.0):
+            # the hold or the spindle stop was not confirmed: a soft reset stops motion and spindle for certain
+            pump = getattr(self, "program_pump", None)
+            if pump is not None:
+                pump.stop()
+            if getattr(self, "streaming_program", False):
+                self._finish_stream(False)
+            self._send_realtime(b"\x18", "Soft reset (load alarm: stop not confirmed in time)")
+            self._spindle_stop_done("Feed hold / spindle stop not confirmed in time: soft reset sent (motion and "
+                                    "spindle stopped; the position may need re-homing). Z was not lifted.")
+
+    def _spindle_stop_done(self, note: str) -> None:
+        self._spindle_stop_stage = ""
+        reason = getattr(self, "_spindle_stop_reason", "")
+        self.terminal_core.log("error", f"{reason} {note}")
+        self.statusBar().showMessage(f"{reason} {note}", 30000)
         self._refresh_spindle_load()
 
     def _refresh_spindle_load(self) -> None:
