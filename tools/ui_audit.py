@@ -239,6 +239,7 @@ def fire_checks(window) -> list[tuple[str, str]]:
         mock.patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok),
         mock.patch.object(QMessageBox, "exec", return_value=int(cancel)),
         mock.patch.object(QDialog, "exec", return_value=0),
+        mock.patch("PySide6.QtPrintSupport.QPrintDialog.exec", return_value=0),  # has its own exec: opens the real one
         mock.patch.object(QMenu, "exec", return_value=None),
         mock.patch.object(QFileDialog, "getOpenFileName", return_value=("", "")),
         mock.patch("PySide6.QtWidgets.QColorDialog.getColor", return_value=QColor()),

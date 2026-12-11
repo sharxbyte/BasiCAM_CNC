@@ -53,7 +53,7 @@ class EdgeFinderDialog(QDialog):
         self.radius_spin.setDecimals(3)
         self.radius_spin.setSuffix(" mm")
         self.radius_spin.setToolTip(
-            "Radius of the edge finder or probe tip (half its diameter); 0 = no compensation. The centre of "
+            "Radius of the edge finder or probe tip (half its diameter); 0 = no compensation. The center of "
             "two edges does not depend on it; a single edge and the width do."
         )
         self.radius_spin.valueChanged.connect(lambda value: self._set_radius(value))
@@ -122,7 +122,7 @@ class EdgeFinderDialog(QDialog):
         axis = self.finder.axis
         if len(self.finder.edges) == 2:
             centre = self.finder.centre()
-            return centre, f"{axis} centre of two edges (width {self.finder.width():.3f} mm)"
+            return centre, f"{axis} center of two edges (width {self.finder.width():.3f} mm)"
         if len(self.finder.edges) == 1:
             return self.finder.single_edge(), f"{axis} edge (tip radius {self.finder.radius:.3f} mm)"
         return None, ""

@@ -62,7 +62,7 @@ Machine: ______________ Controller / firmware: ______________ Date: __________ T
 - [ ] A cut program: the console shows the beam command (M3 / M4 S...) only after the pierce position is reached, and M5 before every rapid. No G0 line ever appears between a beam-on and the following M5.
 - [ ] Plasma: pierce height, pierce delay (G4) and cut height match the cut chart; torch-height control switches as configured.
 - [ ] Waterjet / EDM (export only): the exported file runs in the machine's own software in a dry run.
-- [ ] Tabs / micro-joints hold the parts; lead-ins never touch a neighbouring part; inner contours are cut before the outline.
+- [ ] Tabs / micro-joints hold the parts; lead-ins never touch a neighboring part; inner contours are cut before the outline.
 - [ ] Flash cutting (only if the laser has fast beam gating): a hole grid runs in rows without stopping at each hole.
 
 ## 9. Rotary axis (4th axis or rotary laser)
@@ -163,8 +163,8 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 ## 19. Window and theme
 
-- [ ] On this PC (including at 125 % / 150 % display scaling) the main window opens maximised, and its bottom edge, status bar and KILL sit above the taskbar.
-- [ ] The **☾ Dark / ☀ Light** switch (top right) changes the whole window, the status bar, the 3D view buttons and the terminal (black text in light mode), only in colour, and is remembered. In light mode the accent is baby blue and the KILL a brighter red.
+- [ ] On this PC (including at 125 % / 150 % display scaling) the main window opens maximized, and its bottom edge, status bar and KILL sit above the taskbar.
+- [ ] The **☾ Dark / ☀ Light** switch (top right) changes the whole window, the status bar, the 3D view buttons and the terminal (black text in light mode), only in color, and is remembered. In light mode the accent is baby blue and the KILL a brighter red.
 - [ ] At this PC's normal and 125 % / 150 % scaling no header text, button or label is cut off or covered; on a narrow window the header controls move to a second row.
 
 ## 20. Setup mode, background jobs and pause (v5, air cut first)
@@ -195,7 +195,7 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 
 ## 23. Accessibility
 
-- [ ] Accessibility > Colour vision: Deuteranopia and Protanopia each change the axis colours in the DRO, the 3D view and the triad, and the three axes stay easy to tell apart for that type.
+- [ ] Accessibility > Color vision: Deuteranopia and Protanopia each change the axis colors in the DRO, the 3D view and the triad, and the three axes stay easy to tell apart for that type.
 - [ ] Brightness and contrast sliders change the window live; Reset returns to normal. Large text enlarges the text and the DRO; nothing in the header is cut off.
 
 ## 24. v7: preview tabs, DRO, setup on connect, connection
@@ -212,14 +212,14 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 - [ ] Position > Pick points: clicks snap to corners (marker); Vertex to vertex puts the part's corner exactly on the billet's corner, and the billet does not move.
 - [ ] Move by dragging: the part follows the mouse and snaps to the billet's corners; Esc cancels.
 - [ ] Sketch on a face, Line: click on a model corner starts the line there; click, click chains; a drag draws one line.
-- [ ] Tool inventory: T-slot / dovetail necks plain grey, fly cutter round with an insert, reamer straight; the title-bar X closes the window (asks only with unapplied edits).
+- [ ] Tool inventory: T-slot / dovetail necks plain gray, fly cutter round with an insert, reamer straight; the title-bar X closes the window (asks only with unapplied edits).
 
 ## 26. v8: dimensions, slots, snapping
 
 - [ ] Sketch two points, Smart Dimension (D), click both: with no further click the dimension follows the mouse; above / below gives the horizontal distance, left / right the vertical, beside the line the true distance; the next click opens the Modify box.
 - [ ] In the Modify box, the mouse wheel and the arrows step the value and the sketch follows; Esc puts everything back; Reverse direction moves the other end; Enter keeps it and the tool stays active (Esc twice leaves it).
-- [ ] A dimension that over-defines the sketch asks driven / driving; a driven one is grey in brackets.
-- [ ] Slot with Square ends and a corner radius; select a line and click Slot: the width follows the mouse and the line becomes the centre line.
+- [ ] A dimension that over-defines the sketch asks driven / driving; a driven one is gray in brackets.
+- [ ] Slot with Square ends and a corner radius; select a line and click Slot: the width follows the mouse and the line becomes the center line.
 - [ ] Drag a sketch point onto a model corner: it snaps, and the point turns defined; drag with Ctrl held: no snap.
 
 ## 27. v8: tool holding, table, clamps, patterns
@@ -229,3 +229,10 @@ Follow the machine panel's **Ready checklist** from the top. At each step note t
 - [ ] Place clamp: it snaps into the nearest slot and slides along it; a jog or a program into the clamp is refused.
 - [ ] Place fixture, put a part on it, tick Lock to fixture, move the fixture: the part follows.
 - [ ] Batch pattern a part 3 x 2 on a blank: every copy has its operations; Delete one copy > Turn off selected leaves its place empty; the G-code skips it.
+
+## 28. v11: origins, virtual machine, presets
+
+- [ ] Import a part, choose a corner as part zero, home, then set that zero on the machine: the grid, the part and the DRO agree, and a short X+ / Y+ jog moves the tool right / away in the view too.
+- [ ] Tools > Machines > New from preset...: pick your machine. Compare every value marked "typical, check" with the machine before the first job, then run homing and the soft limits wizard.
+- [ ] Preview > Virtual machine: play a program. The travel directions match the real machine; a clamp placed in the path turns red.
+- [ ] Export a short air-cut program for the machine's own controller and load it there: the header, footer and comments are accepted.

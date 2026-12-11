@@ -15,6 +15,7 @@ import re
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout
 
+from basicam.localization import source_text
 from basicam.program_pump import code_of
 from basicam.spindle_monitor import SENSITIVITIES, SpindleMonitor
 
@@ -102,6 +103,7 @@ class SpindleLoadMixin:
         self._refresh_spindle_load()
 
     def set_spindle_sensitivity(self, level: str) -> None:
+        level = source_text(level)
         if level not in SENSITIVITIES:
             return
         self._spindle().sensitivity = level

@@ -1,9 +1,11 @@
 """Dialogs for part materials, stock kinds and the material library (Materials tab)."""
 from __future__ import annotations
 
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -34,10 +36,37 @@ def _spin(value: float, maximum: float = 100000.0, decimals: int = 3, suffix: st
     return spin
 
 
+def make_searchable(combo: QComboBox, materials: list[Material]) -> None:
+    """Type part of a name, or another name of the material ("10crv2"), to find it in the list."""
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    entries: dict[str, str] = {}
+    for material in materials:
+        entries[material.name] = material.name
+        for alias in material.aliases:
+            entries[f"{alias} ({material.name})"] = material.name
+    completer = QCompleter(list(entries), combo)
+    completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    completer.setFilterMode(Qt.MatchFlag.MatchContains)
+    combo.setCompleter(completer)
+    last = {"name": combo.currentText()}
+
+    def settle(*_args) -> None:
+        text = combo.currentText()
+        name = entries.get(text) or next((m.name for m in materials if text.strip() and m.matches(text)), last["name"])
+        last["name"] = name
+        combo.setCurrentIndex(max(combo.findText(name), 0))
+        combo.setEditText(name)
+
+    completer.activated.connect(lambda _text: QTimer.singleShot(0, combo, settle))
+    combo.lineEdit().editingFinished.connect(settle)
+    combo.settle = settle
+
+
 class SharedMaterialDialog(QDialog):
     """Step 1 after opening several parts: do they all share one material and thickness?"""
 
-    def __init__(self, part_names: list[str], materials: list[str], default_material: str, parent=None) -> None:
+    def __init__(self, part_names: list[str], materials: list[str], default_material: str, parent=None, library=()) -> None:
         super().__init__(parent)
         self.setWindowTitle("Parts material")
         self.same = True
@@ -48,6 +77,8 @@ class SharedMaterialDialog(QDialog):
         self.material.addItems(materials)
         if default_material in materials:
             self.material.setCurrentText(default_material)
+        if library:
+            make_searchable(self.material, library)
         self.thickness = _spin(0.0)
         self.thickness.setSpecialValueText("From part")
         form.addRow("Material", self.material)
@@ -72,7 +103,7 @@ class PartMaterialsDialog(QDialog):
 
     COLUMNS = ("Part", "Material", "Thickness", "Quantity", "Allow rotation")
 
-    def __init__(self, part_names: list[str], materials: list[str], default_material: str, parent=None) -> None:
+    def __init__(self, part_names: list[str], materials: list[str], default_material: str, parent=None, library=()) -> None:
         super().__init__(parent)
         self.setWindowTitle("Material for each part")
         self.resize(720, 360)
@@ -87,6 +118,8 @@ class PartMaterialsDialog(QDialog):
             material.addItems(materials)
             if default_material in materials:
                 material.setCurrentText(default_material)
+            if library:
+                make_searchable(material, library)
             thickness = _spin(0.0)
             thickness.setSpecialValueText("From part")
             quantity = QSpinBox()
@@ -119,7 +152,7 @@ class StockDialog(QDialog):
 
     LABELS = {"block": "Block", "sheet": "Sheet", "plate": "Plate", "bar": "Bar", "tube": "Tube"}
 
-    def __init__(self, spec: StockSpec, materials: list[str], parent=None) -> None:
+    def __init__(self, spec: StockSpec, materials: list[str], parent=None, library=()) -> None:
         super().__init__(parent)
         self.setWindowTitle("Stock")
         layout = QVBoxLayout(self)
@@ -132,6 +165,8 @@ class StockDialog(QDialog):
         self.material.addItems(materials)
         if spec.material in materials:
             self.material.setCurrentText(spec.material)
+        if library:
+            make_searchable(self.material, library)
         top.addRow("Type", self.kind)
         top.addRow("Material", self.material)
         layout.addLayout(top)
@@ -235,6 +270,11 @@ class MaterialsTab(QWidget):
         self.materials = store.list()
         root = QHBoxLayout(self)
         left = QVBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search materials")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        left.addWidget(self.search)
         self.list = QListWidget()
         left.addWidget(self.list, 1)
         row = QHBoxLayout()
@@ -256,6 +296,25 @@ class MaterialsTab(QWidget):
         form.addRow("Name", self.name)
         form.addRow("Family", self.family)
         form.addRow("Density", self.density)
+        self.machinability = _spin(0.0, 500.0, 0, " %")
+        self.machinability.setSpecialValueText("Not set")
+        self.machinability.setToolTip("Machinability rating compared with free-cutting steel (AISI B1112 = 100 %).")
+        self.surface_speed = _spin(0.0, 5000.0, 0, " SFM")
+        self.surface_speed.setSpecialValueText("Built-in value")
+        self.surface_speed.setToolTip("Roughing speed for a high-speed-steel cutter; it sets the suggested spindle speed. "
+                                      "Carbide usually runs 2 to 3 times faster.")
+        self.surface_speed_metric = QLabel()
+        self.surface_speed.valueChanged.connect(
+            lambda v: self.surface_speed_metric.setText(f"{v * 0.3048:.1f} m/min" if v else ""))
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(self.surface_speed)
+        speed_row.addWidget(self.surface_speed_metric)
+        self.chip_load_factor = _spin(1.0, 10.0, 2, " ×")
+        self.chip_load_factor.setMinimum(0.05)
+        self.chip_load_factor.setToolTip("Feed per tooth compared with mild steel. Used when a surface speed is set.")
+        form.addRow("Machinability", self.machinability)
+        form.addRow("Surface speed", speed_row)
+        form.addRow("Chip load", self.chip_load_factor)
         form.addRow("", self.conductive)
         self.process_checks: dict[str, QCheckBox] = {}
         for process in PROCESSES:
@@ -274,9 +333,15 @@ class MaterialsTab(QWidget):
         self.list.clear()
         self.list.addItems([m.name for m in self.materials])
         self.list.blockSignals(False)
+        self._filter(self.search.text())
         if self.materials:
             self.list.setCurrentRow(min(select, len(self.materials) - 1))
             self._show(self.list.currentRow())
+
+    def _filter(self, text: str) -> None:
+        """Hide what does not match; other names count too ("10crv2" finds 80CrV2)."""
+        for row, material in enumerate(self.materials):
+            self.list.item(row).setHidden(bool(text.strip()) and not material.matches(text))
 
     def _show(self, row: int) -> None:
         if not (0 <= row < len(self.materials)):
@@ -285,6 +350,9 @@ class MaterialsTab(QWidget):
         self.name.setText(material.name)
         self.family.setCurrentText(material.family)
         self.density.setValue(material.density_g_cm3)
+        self.machinability.setValue(material.machinability_pct)
+        self.surface_speed.setValue(material.surface_speed_sfm)
+        self.chip_load_factor.setValue(material.chip_load_factor)
         self.conductive.setChecked(material.conductive)
         for process, check in self.process_checks.items():
             check.setChecked(bool(material.processes.get(process, True)))
@@ -300,7 +368,12 @@ class MaterialsTab(QWidget):
             float(self.density.value()),
             {p: c.isChecked() for p, c in self.process_checks.items()},
             self.conductive.isChecked(),
+            machinability_pct=float(self.machinability.value()),
+            surface_speed_sfm=float(self.surface_speed.value()),
+            chip_load_factor=float(self.chip_load_factor.value()),
         )
+        if 0 <= row < len(self.materials):  # not edited here
+            material.notes, material.aliases = self.materials[row].notes, list(self.materials[row].aliases)
         if 0 <= row < len(self.materials):
             self.materials[row] = material
         else:

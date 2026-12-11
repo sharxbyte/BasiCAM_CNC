@@ -46,6 +46,13 @@ ER_SYSTEMS = {
     "ER32": (2.0, 20.0, 1.0, 50.0, 22.5),
     "ER40": (3.0, 26.0, 1.0, 63.0, 25.5),
 }
+# holders that go into a spindle taper, with an ER collet in the end: the same ranges, with the holder's own
+# envelope (nut or body, whichever is wider, and the length that stands out of the spindle)
+ER_SYSTEMS.update({
+    "ISO20": (0.5, 10.0, 1.0, 28.0, 35.0),  # ER16 chucks
+    "BT30": (1.0, 20.0, 1.0, 50.0, 60.0),  # ER20 / ER32 chucks
+    "CAT40": (1.0, 20.0, 1.0, 63.0, 70.0),  # ER32 chucks
+})
 # split router collets: label -> (shank mm, nut diameter, nut length)
 SPLIT_COLLETS = {
     '1/8"': (INCH / 8, 22.0, 18.0),
@@ -56,6 +63,12 @@ SPLIT_COLLETS = {
     "8 mm": (8.0, 26.0, 20.0),
     "12 mm": (12.0, 30.0, 22.0),
 }
+# R8 collets: one nominal shank each, drawn up into the spindle; the envelope is the spindle nose below it
+R8_COLLETS = {label: (size, 50.0, 20.0) for label, size in (
+    ('1/8"', INCH / 8), ('3/16"', 3 * INCH / 16), ('1/4"', INCH / 4), ('5/16"', 5 * INCH / 16), ('3/8"', 3 * INCH / 8), ('1/2"', INCH / 2),
+    ('5/8"', 5 * INCH / 8), ('3/4"', 3 * INCH / 4), ("6 mm", 6.0), ("8 mm", 8.0), ("10 mm", 10.0), ("12 mm", 12.0), ("16 mm", 16.0))}
+FIXED_COLLETS = {"Split": SPLIT_COLLETS, "R8": R8_COLLETS}
+FIXED_NAMES = {"Split": "Split collet", "R8": "R8 collet"}
 # drill chucks: system -> (min, max, body diameter, body length)
 CHUCKS = {
     "Chuck 0.5-6.5": (0.5, 6.5, 30.0, 50.0),
@@ -63,7 +76,7 @@ CHUCKS = {
     "Chuck 1-13": (1.0, 13.0, 42.0, 75.0),
     "Chuck 3-16": (3.0, 16.0, 50.0, 85.0),
 }
-SYSTEMS = tuple(ER_SYSTEMS) + ("Split",) + tuple(CHUCKS) + ("Custom",)
+SYSTEMS = tuple(ER_SYSTEMS) + tuple(FIXED_COLLETS) + tuple(CHUCKS) + ("Custom",)
 DEFAULT_SYSTEM = "ER11"  # a machine with no holding set: a small, safe ER11-class set
 SPLIT_TOLERANCE_MM = 0.05
 
@@ -94,8 +107,8 @@ def all_sizes(system: str) -> list[float]:
     """Every size of a system the owner could have (collets, split collets; chucks have one)."""
     if system in ER_SYSTEMS:
         return er_collet_sizes(system)
-    if system == "Split":
-        return [round(v[0], 4) for v in SPLIT_COLLETS.values()]
+    if system in FIXED_COLLETS:
+        return [round(v[0], 4) for v in FIXED_COLLETS[system].values()]
     return []
 
 
@@ -126,11 +139,11 @@ def holders_for(holding: dict | None) -> list[Holder]:
             low = max(lo, size - step)
             out.append(Holder(system, f"{system} {_fmt(size)} ({low:g}-{size:g} mm)", low, size, nut_d, nut_l, size))
         return out
-    if system == "Split":
+    if system in FIXED_COLLETS:
         out = []
-        for label, (shank, nut_d, nut_l) in SPLIT_COLLETS.items():
+        for label, (shank, nut_d, nut_l) in FIXED_COLLETS[system].items():
             if any(abs(shank - s) < 1e-3 for s in data["sizes"]):
-                out.append(Holder("Split", f"Split collet {label}", shank - SPLIT_TOLERANCE_MM, shank + SPLIT_TOLERANCE_MM,
+                out.append(Holder(system, f"{FIXED_NAMES[system]} {label}", shank - SPLIT_TOLERANCE_MM, shank + SPLIT_TOLERANCE_MM,
                                   nut_d, nut_l, shank))
         return out
     if system in CHUCKS:
@@ -167,8 +180,8 @@ def shank_fits_system(holding: dict | None, shank_mm: float) -> bool:
     if system in ER_SYSTEMS:
         lo, hi, *_rest = ER_SYSTEMS[system]
         return lo - 1e-6 <= shank_mm <= hi + 1e-6
-    if system == "Split":
-        return any(abs(v[0] - shank_mm) <= SPLIT_TOLERANCE_MM for v in SPLIT_COLLETS.values())
+    if system in FIXED_COLLETS:
+        return any(abs(v[0] - shank_mm) <= SPLIT_TOLERANCE_MM for v in FIXED_COLLETS[system].values())
     return holder_for_shank(data, shank_mm) is not None
 
 
@@ -191,8 +204,8 @@ def holding_problem(holding: dict | None, shank_mm: float, holder_label: str = "
         if not lo - 1e-6 <= shank <= hi + 1e-6:
             return f"{system} holds {lo:g}-{hi:g} mm shanks; this shank is {shank:g} mm."
         return f"No {system} collet on this machine holds a {shank:g} mm shank (add that collet in Tool holding)."
-    if system == "Split":
-        have = ", ".join(h.label.replace("Split collet ", "") for h in holders_for(data)) or "none"
-        return f"Split collets on this machine: {have}; none holds a {shank:g} mm shank."
+    if system in FIXED_COLLETS:
+        have = ", ".join(h.label.replace(f"{FIXED_NAMES[system]} ", "") for h in holders_for(data)) or "none"
+        return f"{FIXED_NAMES[system]}s on this machine: {have}; none holds a {shank:g} mm shank."
     lo, hi = system_range(data)
     return f"The {system} holds {lo:g}-{hi:g} mm shanks; this shank is {shank:g} mm."

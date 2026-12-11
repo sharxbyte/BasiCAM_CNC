@@ -15,4 +15,5 @@ tests/gui_helpers.py
 tests/test_safety.py
 tests/test_roadmap.py
 tests/test_v10_*.py
+tests/test_v11_*.py
 .claudeignore

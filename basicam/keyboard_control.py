@@ -158,7 +158,7 @@ class KeyboardMachineControl:
             return KeyResult("cancel", message=self.prompt())
         if self.state is KState.AXIS_CHOSEN:
             self.reset()
-            return KeyResult("cancel", message="Move cancelled")
+            return KeyResult("cancel", message="Move canceled")
         return KeyResult("none")
 
 

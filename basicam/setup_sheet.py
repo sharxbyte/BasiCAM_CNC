@@ -82,7 +82,8 @@ def run_sequence(setups: list, tools_by_name: dict | None = None, est_by_op: dic
             text = f"{setup.name}: reposition / flip / re-clamp the part, {orientation} facing the spindle."
         steps.append(RunStep("setup", text, {"setup": setup.name, "orientation": orientation}))
         how = str(getattr(setup, "part_zero_note", "") or "")
-        zero = getattr(setup, "part_zero_mpos", None)
+        # a zero only planned at import has no measured machine position to print
+        zero = None if getattr(setup, "part_zero_planned", False) else getattr(setup, "part_zero_mpos", None)
         where = f" (last set at machine X{zero[0]:.3f} Y{zero[1]:.3f} Z{zero[2]:.3f})" if zero else ""
         steps.append(RunStep(
             "re-zero",

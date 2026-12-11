@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from basicam.materials import cutting_material
+
 
 @dataclass(frozen=True)
 class MaterialCuttingSpec:
@@ -25,6 +27,18 @@ MATERIAL_CUTTING_SPECS: dict[str, MaterialCuttingSpec] = {
 }
 
 
+def cutting_spec(material: str) -> MaterialCuttingSpec:
+    """The built-in table, else the material library's own cutting data, else "Other"."""
+    if material in MATERIAL_CUTTING_SPECS:
+        return MATERIAL_CUTTING_SPECS[material]
+    entry = cutting_material(material)
+    if entry is None:
+        return MATERIAL_CUTTING_SPECS["Other"]
+    mild = MATERIAL_CUTTING_SPECS["Mild steel"]
+    stepdown = mild.stepdown_factor * min(max(entry.machinability_pct / 70.0, 0.5), 2.0) if entry.machinability_pct else 0.12
+    return MaterialCuttingSpec(entry.surface_speed_sfm, mild.chip_load_mm_per_tooth * entry.chip_load_factor, round(stepdown, 3))
+
+
 @dataclass(frozen=True)
 class CuttingRecommendation:
     rpm: int
@@ -39,7 +53,7 @@ def recommend_cutting_params(
     multiplier: float = 1.0,
     operation_kind: str = "Rough",
 ) -> CuttingRecommendation:
-    spec = MATERIAL_CUTTING_SPECS.get(material, MATERIAL_CUTTING_SPECS["Other"])
+    spec = cutting_spec(material)
     safe_diameter_mm = max(float(diameter_mm), 0.1)
     diameter_in = safe_diameter_mm / 25.4
     safe_flutes = max(int(flutes), 1)

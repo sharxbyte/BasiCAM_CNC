@@ -22,7 +22,8 @@ class ToolHoldingEditor(QGroupBox):
         form = QFormLayout()
         self.system = QComboBox()
         for system in th.SYSTEMS:
-            label = {"Split": "Split router collets"}.get(system, system)
+            label = {"Split": "Split router collets", "R8": "R8 collets", "ISO20": "ISO20 (ER16)", "BT30": "BT30 (ER)",
+                     "CAT40": "CAT40 (ER)"}.get(system, system)
             label = label.replace("Chuck ", "Drill chuck ") + (" mm" if system.startswith("Chuck") else "")
             self.system.addItem(label, system)
         self.system.setToolTip("How tools are held in the spindle: an ER collet size, split router collets, "
@@ -60,8 +61,8 @@ class ToolHoldingEditor(QGroupBox):
     def _fill_sizes(self, system: str, owned: list[float] | None) -> None:
         self.sizes.blockSignals(True)
         self.sizes.clear()
-        if system == "Split":
-            entries = [(label, round(v[0], 4)) for label, v in th.SPLIT_COLLETS.items()]
+        if system in th.FIXED_COLLETS:
+            entries = [(label, round(v[0], 4)) for label, v in th.FIXED_COLLETS[system].items()]
         else:
             entries = [(th._fmt(size), size) for size in th.all_sizes(system)]
         for label, size in entries:
@@ -81,7 +82,7 @@ class ToolHoldingEditor(QGroupBox):
 
     def _update_visibility(self) -> None:
         system = self.system.currentData()
-        listed = system in th.ER_SYSTEMS or system == "Split"
+        listed = system in th.ER_SYSTEMS or system in th.FIXED_COLLETS
         self.sizes_label.setVisible(listed)
         self.sizes.setVisible(listed)
         self.custom_box.setVisible(system == "Custom")

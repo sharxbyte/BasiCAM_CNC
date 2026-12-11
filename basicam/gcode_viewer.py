@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from basicam.machine_presets import apply_dialect
 from basicam.cam_features import GrblModalState
 from basicam.motion_guard import GuardState, interpret_line
 from basicam.window_fit import make_working_window
@@ -484,6 +485,10 @@ class AdvancedEditorWindow(QDialog):
         self.check_program("Generated")
         self.update_lock()
 
+    def _dialect(self) -> str:
+        post = getattr(getattr(self.host, "current_machine", None), "post", None) or {}
+        return str(post.get("dialect", "grbl"))
+
     def save_file(self) -> None:
         violations = self.check_program("Save")
         if violations:
@@ -492,7 +497,7 @@ class AdvancedEditorWindow(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "Save G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
         self._remember_dir(path)
         if path:
-            Path(path).write_text(self.program_text(), encoding="utf-8")
+            Path(path).write_text(apply_dialect(self.program_text(), self._dialect()), encoding="utf-8")
             self._saved_text = self.program_text()
             self.host.terminal_core.log("info", f"Saved program to {path}")
 
@@ -567,7 +572,7 @@ class AdvancedEditorWindow(QDialog):
         before = program.info(start - 1) if start > 1 else info
         header = ["; ---- exported section ----", before.modal.units, "G90", before.modal.wcs]
         body = self.program_text().splitlines()[start - 1 : end]
-        Path(path).write_text("\n".join(header + body) + "\n", encoding="utf-8")
+        Path(path).write_text(apply_dialect("\n".join(header + body) + "\n", self._dialect()), encoding="utf-8")
         sheet = self.host.show_section_setup_sheet(program, start, end)
         Path(path).with_suffix(".setup.md").write_text(sheet, encoding="utf-8")
         self.host.terminal_core.log("info", f"Exported lines {start}-{end} to {path} with its setup sheet.")

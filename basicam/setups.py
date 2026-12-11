@@ -20,6 +20,7 @@ class MachiningSetup:
     work_offset: str = "G54"  # work coordinate system (G54-G59)
     part_zero_mpos: tuple | None = None  # v10 Block 3: machine coordinates of the part zero (None = not set)
     part_zero_note: str = ""  # how it was set, e.g. "X centre of two edges, Y edge, Z touch-off"
+    part_zero_planned: bool = False  # v11 Block 2: chosen at import, not measured at the machine yet
     safe_z_mm: float = 5.0  # rapid height above the stock top
     retract_clearance_mm: float = 2.0  # retract height above the stock top between passes
     stock_clearance_mm: float = 1.0  # extra margin around the part/stock for toolpaths

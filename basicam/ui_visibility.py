@@ -47,7 +47,7 @@ NEVER_HIDDEN = ("kill_button", "hold_button")
 
 MILL_KINDS = ("Rough", "Finish", "Pocket", "Profile", "Trace", "Drill", "Ream", "Tap", "Engrave")
 CUT_KINDS = ("Cut", "Engrave", "Trace")
-LATHE_KINDS = ("Face", "Rough turn", "Finish turn", "Groove", "Part off", "Centre drill", "Thread", "Drill")
+LATHE_KINDS = ("Face", "Rough turn", "Finish turn", "Groove", "Part off", "Center drill", "Thread", "Drill")
 ALL_KINDS = MILL_KINDS + tuple(k for k in CUT_KINDS + LATHE_KINDS if k not in MILL_KINDS)
 
 TRAIT_NAMES = {

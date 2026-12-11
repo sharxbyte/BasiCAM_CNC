@@ -4,7 +4,7 @@ Sketches are flat drawings on a plane (XY, XZ, YZ) or on a face of an imported p
 surface they are projected onto it. A sketch becomes a toolpath target only when it is **fully
 defined**: every point is fixed by dimensions and relations, or anchored to the origin or the model.
 
-## Colours and status
+## Colors and status
 
 - White: fully defined. Yellow (with `*` in the tree): under-defined, it can still move.
   Red: could not solve (conflicting dimensions or relations, a dangling model reference).
@@ -20,7 +20,7 @@ defined**: every point is fixed by dimensions and relations, or anchored to the 
   the chain; clicking the first point closes it. Press **A** for a tangent arc as the next segment.
 - Type a value while drawing (for example `25`, `1in`, `1 1/2"`) and press Enter to make the
   line that long (or the circle that radius) with a dimension.
-- Snapping is by screen distance (Preferences > Sketch snap radius): sketch points and centres
+- Snapping is by screen distance (Preferences > Sketch snap radius): sketch points and centers
   first, then model vertices, midpoints, tangent points, model edges and sketch curves.
 - Snapping adds relations automatically: on a sketch point coincident, on a midpoint midpoint, on a
   curve on-curve, on a **model vertex the point is defined there** (it follows the part when the
@@ -57,7 +57,7 @@ horizontal / vertical relations and dimensions the sketch still needs.
 ## From sketch to toolpath
 
 - Closed loops become regions (loops inside loops are islands), open chains are trace targets and
-  points or circle centres are drill targets. **Check Sketch** must pass: no gaps over 0.01 mm, no
+  points or circle centers are drill targets. **Check Sketch** must pass: no gaps over 0.01 mm, no
   overlaps, no zero-length or self-crossing entities (the message gives the location).
 - Pocket clears a region around its islands; Profile runs Inside, Outside or On the line with
   the tool radius computed by BasiCAM; Trace follows a chain; Drill makes one hole per point.

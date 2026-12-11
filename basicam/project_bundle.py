@@ -204,6 +204,7 @@ def _serialize_setups(setups: list[MachiningSetup]) -> list[dict[str, Any]]:
                 "work_offset": getattr(setup, "work_offset", "G54"),
                 "part_zero_mpos": list(setup.part_zero_mpos) if getattr(setup, "part_zero_mpos", None) else None,
                 "part_zero_note": getattr(setup, "part_zero_note", ""),
+                "part_zero_planned": bool(getattr(setup, "part_zero_planned", False)),
                 "safe_z_mm": float(getattr(setup, "safe_z_mm", 5.0)),
                 "retract_clearance_mm": float(getattr(setup, "retract_clearance_mm", 2.0)),
                 "stock_clearance_mm": float(getattr(setup, "stock_clearance_mm", 1.0)),
@@ -247,7 +248,7 @@ def _deserialize_setups(raw_setups: list[dict[str, Any]]) -> list[MachiningSetup
             _with_extras(
             Operation(
                 name=str(op.get("name", "01 · Rough")),
-                kind=str(op.get("kind", "Rough")),
+                kind=str(op.get("kind", "Rough")).replace("Centre drill", "Center drill"),  # the spelling before v11
                 tool=str(op.get("tool", "End mill")),
                 rpm=int(op.get("rpm", 6000)),
                 feed_mm_min=float(op.get("feed_mm_min", 450.0)),
@@ -278,6 +279,7 @@ def _deserialize_setups(raw_setups: list[dict[str, Any]]) -> list[MachiningSetup
                 work_offset=str(s.get("work_offset", "G54")),
                 part_zero_mpos=tuple(float(v) for v in s["part_zero_mpos"][:3]) if s.get("part_zero_mpos") else None,
                 part_zero_note=str(s.get("part_zero_note", "") or ""),
+                part_zero_planned=bool(s.get("part_zero_planned", False)),
                 safe_z_mm=float(s.get("safe_z_mm", 5.0)),
                 retract_clearance_mm=float(s.get("retract_clearance_mm", 2.0)),
                 stock_clearance_mm=float(s.get("stock_clearance_mm", 1.0)),

@@ -326,7 +326,7 @@ FLUIDNC_ALARMS = {
     12: "Homing fail: a switch is ambiguous (both ends active?).",
     13: "Hard stop.",
     14: "Not homed: home the machine ($H) before moving.",
-    15: "Controller initialisation alarm: check the configuration.",
+    15: "Controller initialization alarm: check the configuration.",
 }
 ALARM_ACTIONS = {
     1: "Check the limit switches, then Unlock ($X) and home again.",
@@ -339,7 +339,7 @@ ALARM_ACTIONS = {
 }
 GRBL_ERRORS = {
     1: "Letter not found in a G-code word.", 2: "Numeric value missing or invalid.",
-    3: "'$' command not recognised.", 4: "Negative value for a positive-only setting.",
+    3: "'$' command not recognized.", 4: "Negative value for a positive-only setting.",
     5: "Homing is not enabled in settings.", 6: "Step pulse time must be over 3 µs.",
     7: "EEPROM read failed.", 8: "'$' command only allowed when Idle.",
     9: "G-code locked out during alarm or jog.", 10: "Soft limits need homing enabled.",

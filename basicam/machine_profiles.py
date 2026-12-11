@@ -43,6 +43,7 @@ from basicam.bar_feed import BarFeed
 from basicam.window_fit import scrollable
 from basicam.rotary_devices import DEVICE_KINDS, MOUNTS, RotaryDevice
 from basicam.tool_changer import CHANGER_LABELS, ToolChanger, ToolTable
+from basicam.machine_presets import DIALECTS, POSTS, preset_of
 from basicam.machine_types import (
     CONTROLLERS,
     LAYOUT_LABELS,
@@ -233,6 +234,9 @@ class MachineProfile:
     motor_hold: bool = False  # v7 Block 7: the owner chose Keep motors powered ($1=255)
     tool_holding: dict = field(default_factory=dict)  # v8 Block 6: {"system", "sizes", "custom"} (tool_holding.py)
     table: dict = field(default_factory=dict)  # v8 Block 7: the optional table (machine_table.TableSpec); {} = none
+    frame: str = ""  # v11 Block 3: what the virtual machine shows: "gantry", "moving_table", "column" ("" = gantry)
+    post: dict = field(default_factory=dict)  # v11 Block 6: {"dialect", "header", "footer"}; {} = BasiCAM's own
+    preset: dict = field(default_factory=dict)  # v11 Block 6: the preset it came from and its upgrade packages
 
     def rotary_device(self) -> RotaryDevice | None:
         if not self.rotary_devices:
@@ -466,6 +470,16 @@ class MachinesTab(QWidget):
         row.addWidget(add)
         row.addWidget(remove)
         left.addLayout(row)
+        preset_row = QHBoxLayout()
+        from_preset = QPushButton("New from preset...")
+        from_preset.setToolTip("Pick the brand, model and version, or your control board; work area, speeds, holder and G-code format are filled in.")
+        from_preset.clicked.connect(self._new_from_preset)
+        self.upgrades_button = QPushButton("Upgrades...")
+        self.upgrades_button.setToolTip("Change the upgrade packages of a machine made from a preset. Its port, limits and keep-outs stay.")
+        self.upgrades_button.clicked.connect(self._edit_preset)
+        preset_row.addWidget(from_preset)
+        preset_row.addWidget(self.upgrades_button)
+        left.addLayout(preset_row)
         root.addLayout(left, 1)
 
         form = QFormLayout()
@@ -563,6 +577,16 @@ class MachinesTab(QWidget):
         self.tool_change = QComboBox()
         self.tool_change.addItems(["Manual", "Manual with tool length probe", "Automatic"])
         form.addRow("Tool change", self.tool_change)
+        self.dialect = QComboBox()
+        for key, label in DIALECTS.items():
+            self.dialect.addItem(label, key)
+        self.dialect.setToolTip("How exported files are written: Mach and Haas controls need comments in parentheses, Haas also % lines.")
+        form.addRow("G-code format", self.dialect)
+        self.gcode_header, self.gcode_footer = QTextEdit(), QTextEdit()
+        for box, label in ((self.gcode_header, "G-code header"), (self.gcode_footer, "G-code footer")):
+            box.setAcceptRichText(False)
+            box.setFixedHeight(70)
+            form.addRow(label, box)
         self.notes = QTextEdit()
         self.notes.setFixedHeight(60)
         form.addRow("Notes", self.notes)
@@ -807,6 +831,11 @@ class MachinesTab(QWidget):
         self.aux_box.set_indexed_holders(bool(getattr(m, "indexed_holders", False)))
         self.probe.setChecked(m.probe_present)
         self.tool_change.setCurrentText(m.tool_change_mode)
+        post = {**POSTS["grbl"], **(getattr(m, "post", {}) or {})}
+        self.dialect.setCurrentIndex(max(0, self.dialect.findData(post["dialect"])))
+        self.gcode_header.setPlainText("\n".join(post["header"]))
+        self.gcode_footer.setPlainText("\n".join(post["footer"]))
+        self.upgrades_button.setEnabled(preset_of(m)[0] is not None)
         self.notes.setPlainText(m.notes)
         self.keep_out_table.setRowCount(0)
         for zone in m.keep_out_zones:
@@ -901,6 +930,10 @@ class MachinesTab(QWidget):
         m.indexed_holders = self.aux_box.indexed_holders()
         m.probe_present = self.probe.isChecked()
         m.tool_change_mode = self.tool_change.currentText()
+        post = {"dialect": self.dialect.currentData() or "grbl",
+                "header": [line.strip() for line in self.gcode_header.toPlainText().splitlines() if line.strip()],
+                "footer": [line.strip() for line in self.gcode_footer.toPlainText().splitlines() if line.strip()]}
+        m.post = post if m.post or post != POSTS["grbl"] else {}
         m.notes = self.notes.toPlainText()
         m.keep_out_zones = self._read_keep_outs()
         m.tool_holding = self.holding_editor.holding()
@@ -941,6 +974,35 @@ class MachinesTab(QWidget):
         self.machinesChanged.emit()
         self.name.setFocus()
         self.name.selectAll()
+
+    def _new_from_preset(self) -> None:
+        if not self.maybe_save():
+            return
+        from basicam.machine_presets_ui import MachinePresetDialog
+
+        dialog = MachinePresetDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        m = dialog.apply_to(MachineProfile())
+        self.machines.append(m)
+        self.store.save(m)
+        self._unsaved_new.add(m.machine_id)
+        self._refresh_list(m.machine_id)
+        self.machinesChanged.emit()
+
+    def _edit_preset(self) -> None:
+        m = self.current_machine()
+        if m is None or not self.maybe_save():
+            return
+        from basicam.machine_presets_ui import MachinePresetDialog
+
+        dialog = MachinePresetDialog(self, machine=m)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        dialog.apply_to(m)
+        self.store.save(m)
+        self._refresh_list(m.machine_id)
+        self.machinesChanged.emit()
 
     def _remove(self) -> None:
         m = self.current_machine()
@@ -1199,7 +1261,7 @@ class PreflightDialog(QDialog):
         self.plate_unit = QPushButton("mm")
         self.plate_unit.setCheckable(True)
         self.plate_unit.setAutoDefault(False)
-        self.plate_unit.setToolTip("Show the plate height in millimetres or inches.")
+        self.plate_unit.setToolTip("Show the plate height in millimeters or inches.")
         form.addWidget(self.plate_unit, 0, 2)
         self.probe_help = QLabel("Stop the spindle, touch the plate to the bit, then lift it.")
         self.probe_help.setWordWrap(True)
@@ -1401,7 +1463,7 @@ class RotaryDeviceDialog(QDialog):
         centre_row = QHBoxLayout()
         for spin in self.centre:
             centre_row.addWidget(spin)
-        form.addRow("Face centre X / Y / Z · mm", centre_row)
+        form.addRow("Face center X / Y / Z · mm", centre_row)
         self.headstock = self._spin(1, 2000, d.headstock_diameter_mm)
         form.addRow("Headstock / chuck diameter · mm", self.headstock)
         self.throw = self._spin(1, 2000, d.throw_mm)

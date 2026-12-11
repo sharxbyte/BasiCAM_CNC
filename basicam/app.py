@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -72,12 +73,11 @@ from basicam.importers import (
     SUPPORTED_SUFFIXES,
     load_part,
     geometry_min_corner,
-    load_part_geometry,
     offset_geometry,
     place_at_origin,
     scale_solid_shape,
 )
-from basicam.materials import MaterialStore
+from basicam.materials import MaterialStore, is_hard
 from basicam.machine_profiles import RotaryDeviceDialog
 from basicam.tool_changer import ToolChanger, ToolTable, tool_change_block, tools_not_loaded
 from basicam.about import APP_VERSION, show_terms_dialog
@@ -85,7 +85,10 @@ from basicam.kill_button import KillButton
 from basicam.toggle_switch import ToggleSwitch
 from basicam.flow_layout import FlowLayout
 from basicam.dro_widget import DroWidget
-from basicam.scene_axes import AXIS_OFFSET_UNITS, GRID_OFFSET_UNITS, draw_axis_lines, set_line_offset
+from basicam.axis_labels import TriadLabels
+from basicam.import_worker import ImportCancelled, load_with_progress
+from basicam.origins import DEFAULT_PART_ZERO, PART_ZERO_CHOICES, PartZeroDialog, part_zero_point, planned_corner
+from basicam.scene_axes import AXIS_OFFSET_UNITS, GRID_OFFSET_UNITS, ISOMETRIC_DIRECTION, draw_axis_lines, set_line_offset, use_front_right_view
 from basicam.highlight_tabs import HighlightTabWidget
 from basicam.wheel_guard import mark_no_wheel_edits
 from basicam.background_job import (LeaveMachineModeDialog, OpenDuringJobDialog, bounds_union,
@@ -112,7 +115,11 @@ from basicam.sketch_interaction import (
     relation_for_snap,
     tangent_arc_points,
 )
-from basicam.part_materials_dialog import PartMaterialsDialog, SharedMaterialDialog, StockDialog
+from basicam.localization import source_text, tr
+from basicam.machine_presets import POSTS, apply_dialect
+from basicam.virtual_machine import view_point
+from basicam.virtual_machine_ui import VirtualMachineMixin
+from basicam.part_materials_dialog import make_searchable, PartMaterialsDialog, SharedMaterialDialog, StockDialog
 from basicam.stock import StockSpec, build_stock_mesh
 from basicam.machine import (
     GrblCapabilities,
@@ -123,7 +130,7 @@ from basicam.machine import (
     parse_grbl_capabilities,
     parse_grbl_status,
 )
-from basicam.importers import set_dwg_converter
+from basicam.importers import set_dwg_converter, set_mesh_tolerance
 from basicam.exporters import export_parts
 from basicam.models import PartModel, PartRole
 from basicam.operations import Operation, operation_warnings
@@ -208,7 +215,7 @@ from basicam.cam_envelope_stock_removal import (
     MachineKinematicsProfile,
     StockRemovalEstimator,
 )
-from basicam.safety import AdvancedSettingsDialog, SafetyGates
+from basicam.safety import AdvancedSettingsDialog, SafetyGates, mesh_tolerance_setting
 from basicam.terminal import CommandValidator, TerminalCore, TerminalDock, TerminalView
 from basicam.operation_stack import OperationDropArea, OperationRow, move_operation, renumber
 from basicam.ui_tips import apply_tooltips
@@ -1159,7 +1166,7 @@ class CamWorkspaceTabsMixin:
             "Machine": getattr(machine, "name", "") if machine is not None else "",
         }
         for setup in self.setups:
-            zero = getattr(setup, "part_zero_mpos", None)
+            zero = None if getattr(setup, "part_zero_planned", False) else getattr(setup, "part_zero_mpos", None)
             note = getattr(setup, "part_zero_note", "") or "set at the machine"
             header[f"Part zero ({setup.name})"] = (f"{setup.work_offset}: {note}"
                                                    + (f" at X{zero[0]:.3f} Y{zero[1]:.3f} Z{zero[2]:.3f}" if zero else ""))
@@ -1377,12 +1384,13 @@ class CamWorkspaceTabsMixin:
         if not segs:
             return
         self.toolpath_player.set_segments(segs)
+        self._vm_take_lead(0.0)
 
         cut_pts, cut_lines = [], []
         rapid_pts, rapid_lines = [], []
         for seg in segs:
-            s = list(seg.start)
-            e = list(seg.end)
+            s = list(view_point(seg.start, seg.metadata))  # lathe moves: along the stock, like the side view
+            e = list(view_point(seg.end, seg.metadata))
             if seg.kind in ("rapid", "retract"):
                 idx = len(rapid_pts)
                 rapid_pts.extend([s, e])
@@ -1424,8 +1432,12 @@ class CamWorkspaceTabsMixin:
         frame = self.toolpath_player.current_frame()
         if plotter is None or frame is None or not hasattr(plotter, "add_mesh"):
             return
+        if self._vm_on():  # the virtual machine's own cutter shows the position
+            self._move_virtual_machine()
+            return
         dia = float(self._tool_diameter_mm()) if hasattr(self, "tool_diameter") else 6.0
-        sphere = pv.Sphere(radius=max(0.5, dia * 0.4), center=frame.position)
+        at = view_point(frame.position, self.toolpath_player.segments[frame.index].metadata)
+        sphere = pv.Sphere(radius=max(0.5, dia * 0.4), center=at)
         self._sim_marker_actor = plotter.add_mesh(sphere, name="cam_sim_marker", color=theme_color("sim_marker"))
 
     def _on_toggle_sim_playback(self) -> None:
@@ -1435,6 +1447,11 @@ class CamWorkspaceTabsMixin:
         else:
             if not self.toolpath_player.segments:
                 self.toolpath_player.set_segments(self._current_toolpath_segments())
+            if self.toolpath_player.current_index >= len(self.toolpath_player.segments) - 1:
+                self.toolpath_player.reset()  # played to the end: start over
+                self._vm_take_lead(0.0)
+            self._vm_take_lead(getattr(self, "_vm_along", None))
+            self._sim_timer.setInterval(40 if self._vm_on() else 120)
             self._sim_timer.start()
             self.sim_status.append("Playback running...")
 
@@ -1442,19 +1459,31 @@ class CamWorkspaceTabsMixin:
         if not self.toolpath_player.segments:
             self._sim_timer.stop()
             return
+        if self._vm_on():
+            running = self._vm_step()
+            self._show_sim_frame(self.toolpath_player.current_frame())
+            if not running:
+                self._sim_timer.stop()
+                self.sim_status.append("Playback complete.")
+            return
         if self.toolpath_player.current_index >= len(self.toolpath_player.segments) - 1:
             self._sim_timer.stop()
             self.sim_status.append("Playback complete.")
             return
         frame = self.toolpath_player.step(1)
         if frame is not None:
-            x, y, z = frame.position
-            self.sim_status.setPlainText(
-                f"Frame {frame.index + 1}/{len(self.toolpath_player.segments)} | t={frame.time_s:.2f}s\n"
-                f"Kind: {frame.segment_kind} | Op: {frame.operation_name}\n"
-                f"Pos: X={x:.3f}, Y={y:.3f}, Z={z:.3f} | F={frame.feed_mm_min:.1f} | S={frame.rpm}"
-            )
+            self._show_sim_frame(frame)
             self._update_sim_marker()
+
+    def _show_sim_frame(self, frame) -> None:
+        x, y, z = frame.position
+        text = (f"Frame {frame.index + 1}/{len(self.toolpath_player.segments)} | t={frame.time_s:.2f}s\n"
+                f"Kind: {frame.segment_kind} | Op: {frame.operation_name}\n"
+                f"Pos: X={x:.3f}, Y={y:.3f}, Z={z:.3f} | F={frame.feed_mm_min:.1f} | S={frame.rpm}")
+        hits = getattr(self, "_vm_hit", None)
+        if self._vm_on() and hits:
+            text += "\nCOLLISION: " + "; ".join(hits)
+        self.sim_status.setPlainText(text)
 
     def _current_toolpath_segments(self):
         segs = list(getattr(self.toolpath_player, "segments", []))
@@ -1498,16 +1527,15 @@ class CamWorkspaceTabsMixin:
         if not self.toolpath_player.segments:
             self.toolpath_player.set_segments(self._current_toolpath_segments())
         frame = self.toolpath_player.step(delta)
+        self._vm_take_lead(None)
         if frame is not None:
-            x, y, z = frame.position
-            self.sim_status.setPlainText(
-                f"Frame {frame.index + 1}/{len(self.toolpath_player.segments)} | t={frame.time_s:.2f}s\n"
-                f"Kind: {frame.segment_kind} | Op: {frame.operation_name}\n"
-                f"Pos: X={x:.3f}, Y={y:.3f}, Z={z:.3f} | F={frame.feed_mm_min:.1f} | S={frame.rpm}"
-            )
+            self._update_sim_marker()
+            self._show_sim_frame(frame)
 
     def _on_reset_sim(self) -> None:
         frame = self.toolpath_player.reset()
+        self._vm_take_lead(0.0)
+        self._update_sim_marker()
         self.sim_status.setPlainText("Simulation reset." if frame is None else f"Frame 1: {frame.position}")
 
     def _on_estimate_stock_and_features(self) -> None:
@@ -1585,7 +1613,7 @@ class CamWorkspaceTabsMixin:
         self.setup_sheet_preview.setPlainText(
             "Exported CAM package:\n" + "\n".join(f"- {k}: {v}" for k, v in paths.items())
         )
-class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, ConnectionKeeperMixin, CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
+class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, ConnectionKeeperMixin, CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def __init__(self, secondary_host=None) -> None:
         """``secondary_host``: the main window this workflow is a viewport tab of (v5 Block 2). A secondary
         workflow has its own parts, setups, undo history, autosave and .bcam file, but no machine control."""
@@ -1601,6 +1629,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         activate_theme(self.settings)
         self._sync_terminal_colors()
         set_dwg_converter(str(self.settings.value("import/dwg_converter", "") or ""))
+        set_mesh_tolerance(mesh_tolerance_setting(self.settings))
         self.safety = SafetyGates(self.settings)
         self.machine_store = MachineStore(self.settings)
         self.material_store = MaterialStore(self.settings)
@@ -2163,7 +2192,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
     def _default_overlap_pct(self) -> float:
         base = self.QUALITY_OVERLAP.get(self.finish_quality.currentText(), 50.0)
-        if self.stock_material.currentText() in self.HARD_MATERIALS:
+        if self.stock_material.currentText() in self.HARD_MATERIALS or is_hard(self.stock_material.currentText()):
             base += 10.0
         return min(base, 90.0)
 
@@ -2709,6 +2738,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.relation_glyphs_action.setChecked(self._show_relation_glyphs())
         self.relation_glyphs_action.toggled.connect(self._set_relation_glyphs)
         view_menu.addAction(self.relation_glyphs_action)
+        view_menu.addAction(self._new_vm_action())
 
         tools_menu = self.menuBar().addMenu("Tools")
         self._add_command(tools_menu, "tool_inventory", "Tool inventory...", "Ctrl+T", self.open_tool_library)
@@ -2733,6 +2763,10 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         options_menu = self.menuBar().addMenu("Options")
         self._add_command(options_menu, "key_bindings", "Key bindings...", "", self._show_key_bindings)
         self._add_command(options_menu, "preferences", "Preferences...", "", self._show_preferences)
+        language_menu = options_menu.addMenu("Language / Localization")
+        self.language_menu = language_menu
+        language_menu.aboutToShow.connect(self._fill_language_menu)
+        self._fill_language_menu()
         self._add_command(options_menu, "job_info", "Job information...", "", self._show_job_information)
         tooltips_action = QAction("Toggle tool tips", self)
         tooltips_action.setCheckable(True)
@@ -2806,7 +2840,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         # v6 Block 4: Accessibility (colour vision, brightness / contrast, large text)
         access_menu = self.menuBar().addMenu("Accessibility")
         self.accessibility_menu = access_menu
-        vision_menu = access_menu.addMenu("Colour vision")
+        vision_menu = access_menu.addMenu("Color vision")
         self.vision_group = QActionGroup(self)
         self.vision_group.setExclusive(True)
         self.vision_actions: dict[str, QAction] = {}
@@ -3034,7 +3068,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.goto_buttons = [go_zero, raise_z]
         self.edge_finder_button = QPushButton("Edge finder...")
         self.edge_finder_button.setToolTip(
-            "Touch two edges (or one) with an edge finder or probe: the middle becomes the part zero (centre "
+            "Touch two edges (or one) with an edge finder or probe: the middle becomes the part zero (center "
             "finding), with optional radius compensation."
         )
         self.edge_finder_button.clicked.connect(lambda *_: self.open_edge_finder())
@@ -3309,7 +3343,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.production = None
 
     # ------------------------------------------------------------ turning operations (v2 Block 21)
-    LATHE_KINDS = ("Face", "Rough turn", "Finish turn", "Groove", "Part off", "Centre drill", "Thread")
+    LATHE_KINDS = ("Face", "Rough turn", "Finish turn", "Groove", "Part off", "Center drill", "Thread")
 
     def _lathe_threading(self) -> bool:
         from basicam.machine_types import controller_spec
@@ -3352,7 +3386,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         if kind == "Face":
             z_face = max((z for z, _r in profile), default=z_end - float(op.depth_mm))
             return tp.facing(stock_r, z_end, z_face, float(op.stepdown_mm), feed, rpm, meta)
-        if kind == "Centre drill":
+        if kind == "Center drill":
             z_face = max((z for z, _r in profile), default=z_end)
             return tp.drill_on_axis(z_face, float(op.depth_mm), float(op.peck_mm), feed, rpm, meta)
         if kind == "Groove":
@@ -3409,7 +3443,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
         diameter, length, stick = spin(current.stock_diameter_mm, 0.1), spin(current.stock_length_mm, 0.1), spin(current.stick_out_mm, 0.1)
         ev, ew = spin(current.eccentric_mm[0]), spin(current.eccentric_mm[1])
-        ev.setToolTip("Off-centre turning: how far the turning axis sits from the stock's own centre.")
+        ev.setToolTip("Off-center turning: how far the turning axis sits from the stock's own center.")
         jaws = QSpinBox()
         jaws.setRange(0, 12)
         jaws.setValue(current.jaw_count)
@@ -3418,7 +3452,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         inside = QCheckBox("Grip from the inside (a bore)")
         inside.setChecked(current.inside_clamp)
         for label, widget in (("Stock diameter", diameter), ("Stock length", length), ("Stick-out from the jaws", stick),
-                              ("Off-centre Y", ev), ("Off-centre Z", ew), ("Jaws", jaws), ("Gripping diameter", grip),
+                              ("Off-center Y", ev), ("Off-center Z", ew), ("Jaws", jaws), ("Gripping diameter", grip),
                               ("Jaw width", jaw_w), ("Jaw height", jaw_h)):
             form.addRow(label, widget)
         form.addRow("", inside)
@@ -3485,7 +3519,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             from basicam.turning_setup import jaw_offsets
 
             offsets = jaw_offsets(turning.eccentric_mm, device.jaw_angles())
-            self.terminal_core.log("info", "Off-centre turning - jaw adjustments: " + ", ".join(f"jaw {i + 1} {o:+.3f} mm" for i, o in enumerate(offsets)))
+            self.terminal_core.log("info", "Off-center turning - jaw adjustments: " + ", ".join(f"jaw {i + 1} {o:+.3f} mm" for i, o in enumerate(offsets)))
         self._turning_side_view = True
         self._refresh_scene(reset_camera=False)
         return turning
@@ -4823,7 +4857,10 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
                 if getattr(self, "ui_mode", "design") != "machine":
                     self._show_kill_and_terminal_for_mode()  # a background job ending hides KILL again
                 if status.work_offset is not None:
+                    moved = self._wco()
                     self.last_wco = tuple(status.work_offset)
+                    if not np.allclose(moved, self._wco(), atol=1e-4):
+                        self._queue_scene_refresh()  # machine zero, table and clamps moved against the part
                     # v10 Block 3: the controller's WCO is the part zero; the DRO shows MPos - WCO
                     self.zero_reference_mpos = tuple(float(v) for v in tuple(status.work_offset)[:3])
                 # v9 Block 4: an alarm no longer cancels a finished preflight; Reset / Unlock and carry on
@@ -5688,26 +5725,47 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         return TableSpec.from_dict(getattr(machine, "table", {}) or {}) if machine is not None else None
 
     def _draw_zero_markers(self) -> None:
-        """v10 Block 3: machine view only: the part zero (scene origin) and the machine zero (-WCO)."""
+        """The machine zero (always, the grid's origin) and the part zero (the view's origin, G-code 0,0,0),
+        which is shown only once there is a part (v11 Block 2)."""
         for name in ("part-zero-marker", "machine-zero-marker"):
             self.plotter.remove_actor(name, render=False)
-        if getattr(self, "ui_mode", "design") != "machine" or self.last_wco is None:
-            return
-        wco = self._wco()
-        points = np.array([[0.0, 0.0, 0.0], [-wco[0], -wco[1], -wco[2]]])
-        labels = [f"Part zero ({self._part_zero_wcs()})", "Machine zero"]
-        try:
-            self.plotter.add_point_labels(points[:1], labels[:1], name="part-zero-marker", font_size=11,
-                                          point_color=theme_color("highlight"), point_size=12, render_points_as_spheres=True,
-                                          shape_opacity=0.0, always_visible=True, pickable=False, render=False)
-            self.plotter.add_point_labels(points[1:], labels[1:], name="machine-zero-marker", font_size=10,
-                                          point_color=theme_color("muted"), point_size=9, render_points_as_spheres=True,
-                                          shape_opacity=0.0, always_visible=True, pickable=False, render=False)
-        except Exception:
-            pass  # a marker is a convenience: never let it break the scene
+        machine_zero = self._machine_zero_scene()
+        has_part = any(p.role is not PartRole.STOCK and p.mesh is not None and p.mesh.n_points for p in self.parts)
+        part_label = f"Part zero ({self._part_zero_wcs()})"
+        markers = []
+        if has_part and float(np.linalg.norm(machine_zero)) < 1e-6:
+            markers.append(("part-zero-marker", np.zeros(3), f"{part_label} = machine zero", 11, "highlight", 12))
+        else:
+            markers.append(("machine-zero-marker", machine_zero, "Machine zero", 10, "muted", 9))
+            if has_part:
+                markers.append(("part-zero-marker", np.zeros(3), part_label, 11, "highlight", 12))
+        for name, point, label, font, token, size in markers:
+            try:
+                self.plotter.add_point_labels(np.asarray([point], dtype=float), [tr(label)], name=name, font_size=font_px(font),
+                                              text_color=theme_color("text"), point_color=theme_color(token),
+                                              point_size=size, render_points_as_spheres=True, shape_opacity=0.0,
+                                              always_visible=True, pickable=False, render=False)
+            except Exception:
+                pass  # a marker is a convenience: never let it break the scene
+
+    def planned_part_zero(self) -> tuple[float, float, float] | None:
+        """Machine coordinates of the active setup's part zero as planned at import (or set earlier)."""
+        setups = getattr(self, "setups", None) or []
+        index = int(getattr(self, "active_setup_index", 0) or 0)
+        if not 0 <= index < len(setups):
+            return None
+        active = setups[index]
+        same_offset = [s for s in setups if s.work_offset == active.work_offset]
+        zero = next((s.part_zero_mpos for s in [active, *same_offset, *setups] if s.part_zero_mpos), None)
+        return tuple(float(v) for v in zero[:3]) if zero else None
 
     def _wco(self) -> np.ndarray:
+        """Part zero in machine coordinates: reported by the controller, else planned, else machine zero."""
         return np.asarray(self.motion_guard.work_offset(), dtype=float) if hasattr(self, "motion_guard") else np.zeros(3)
+
+    def _machine_zero_scene(self) -> np.ndarray:
+        """Where machine zero lies in the view (the view is in part-zero coordinates)."""
+        return -self._wco()
 
     def _build_table_items_box(self) -> QWidget:
         from basicam.machine_table import CLAMP_PRESETS
@@ -5792,7 +5850,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self._table_placing = None
         if hasattr(self, "plotter"):
             self.plotter.remove_actor("table-item-preview", render=True)
-        self.statusBar().showMessage("Placing cancelled.", 2000)
+        self.statusBar().showMessage("Placing canceled.", 2000)
 
     def _table_point_at(self, position: QPoint):
         """The mouse on the table top (machine coordinates), or on Z 0 of the work without a table."""
@@ -6047,7 +6105,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
         spec = self._table_spec()
         if spec is None:
-            self.statusBar().showMessage("This machine has no table modelled (Machine settings > Table).", 5000)
+            self.statusBar().showMessage("This machine has no table modeled (Machine settings > Table).", 5000)
             return False
         if part is None or part.mesh is None or not part.mesh.n_points:
             return False
@@ -6641,8 +6699,8 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         rnd = QFormLayout(self.pattern_round_box)
         rnd.setContentsMargins(0, 0, 0, 0)
         self.pattern_centre = [self._double_spin(0.0, -10000.0, 10000.0, 3) for _ in range(2)]
-        rnd.addRow("Centre X", self.pattern_centre[0])
-        rnd.addRow("Centre Y", self.pattern_centre[1])
+        rnd.addRow("Center X", self.pattern_centre[0])
+        rnd.addRow("Center Y", self.pattern_centre[1])
         self.pattern_count = QSpinBox()
         self.pattern_count.setRange(1, 1000)
         self.pattern_count.setValue(6)
@@ -6655,13 +6713,13 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.pattern_vertices = QListWidget()
         self.pattern_vertices.setMaximumHeight(90)
         rnd.addRow("Vertices", self.pattern_vertices)
-        self.pattern_centre_on = QCheckBox("A copy at the centre")
+        self.pattern_centre_on = QCheckBox("A copy at the center")
         rnd.addRow("", self.pattern_centre_on)
         self.pattern_rotate = QCheckBox("Turn the copies")
         self.pattern_rotate.setChecked(True)
         rnd.addRow("", self.pattern_rotate)
         self.pattern_slot_angle = self._double_spin(0.0, -180.0, 180.0, 2)
-        self.pattern_slot_angle.setToolTip("Slots: turn each copy about its own centre so they no longer all point at the centre.")
+        self.pattern_slot_angle.setToolTip("Slots: turn each copy about its own center so they no longer all point at the center.")
         rnd.addRow("Slot angle", self.pattern_slot_angle)
         self.pattern_trim = QCheckBox("Trim slots where they meet")
         self.pattern_trim.setToolTip("Radiating slots are cut short where they would meet; off: they continue past each other.")
@@ -8008,8 +8066,9 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         index = self.tool_name.currentIndex() if hasattr(self, "tool_name") else -1
         if not 0 <= index < len(self.tools):
             return
-        mesh = create_tool_mesh(self.tools[index]).translate(self.ghost_tool_pose, inplace=False)
-        self.plotter.add_mesh(mesh, color=theme_color("highlight"), opacity=0.35, name="ghost-tool", pickable=False)
+        if not self._vm_on():
+            mesh = create_tool_mesh(self.tools[index]).translate(self.ghost_tool_pose, inplace=False)
+            self.plotter.add_mesh(mesh, color=theme_color("highlight"), opacity=0.35, name="ghost-tool", pickable=False)
         if self.ghost_path is not None:
             self.plotter.add_mesh(
                 pv.Line(self.ghost_path[0], self.ghost_path[1]), color=theme_color("toolpath_cut"),
@@ -9424,7 +9483,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
     def _build_colour_overrides_group(self, parent):
         """Colour override buttons; returns (group, pending dict filled on change). Red only for Error."""
-        group = QGroupBox("Colours")
+        group = QGroupBox("Colors")
         grid = QGridLayout(group)
         pending: dict[str, str] = {}
 
@@ -9434,12 +9493,12 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
         def choose(token, button):
             current = QColor(pending.get(token, theme_color(token)))
-            chosen = QColorDialog.getColor(current, parent, "Choose colour")
+            chosen = QColorDialog.getColor(current, parent, "Choose color")
             if not chosen.isValid():
                 return
             value = chosen.name()
             if token not in ("error", "keepout") and is_red(value):
-                QMessageBox.information(parent, "Colours", "Red is reserved for errors; choose another colour.")
+                QMessageBox.information(parent, "Colors", "Red is reserved for errors; choose another color.")
                 return
             pending[token] = value
             paint(button, value)
@@ -9450,8 +9509,8 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             paint(button, theme_color(token))
             button.clicked.connect(lambda _=False, t=token, b=button: choose(t, b))
             grid.addWidget(button, row // 2, (row % 2) * 2 + 1)
-        reset = QPushButton("Reset colours")
-        reset.setToolTip("Return every colour to the default palette when you press Save.")
+        reset = QPushButton("Reset colors")
+        reset.setToolTip("Return every color to the default palette when you press Save.")
 
         def reset_all():
             for token, _title in self.OVERRIDABLE_COLOURS:
@@ -9532,7 +9591,47 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             QMessageBox.information(self, "Settings > Advanced", "Not available in Beginner mode.")
             return
         AdvancedSettingsDialog(self.safety, self).exec()
+        set_mesh_tolerance(mesh_tolerance_setting(self.settings))
         self._refresh_advanced_gcode_action()
+
+    def _fill_language_menu(self) -> None:
+        from basicam import localization as loc
+
+        menu = self.language_menu
+        menu.clear()
+        chosen = str(self.settings.value(loc.LANGUAGE_KEY, loc.DEFAULT_LOCALE) or loc.DEFAULT_LOCALE)
+        packs = loc.available()
+        if chosen not in {p.locale for p in packs}:
+            chosen = loc.DEFAULT_LOCALE  # its pack is gone
+        for pack in packs:
+            action = menu.addAction(pack.name)
+            action.setCheckable(True)
+            action.setChecked(pack.locale == chosen)
+            action.triggered.connect(lambda _c=False, code=pack.locale: self.set_language(code))
+        menu.addSeparator()
+        menu.addAction("Install language pack...", self._install_language_pack)
+
+    def set_language(self, locale: str) -> None:
+        from basicam import localization as loc
+
+        self.settings.setValue(loc.LANGUAGE_KEY, locale)
+        if locale != loc.active_locale():
+            QMessageBox.information(self, "Language", "The language changes the next time BasiCAM CNC starts.")
+
+    def _install_language_pack(self) -> None:
+        from basicam import localization as loc
+
+        path, _ = QFileDialog.getOpenFileName(self, "Install language pack", start_dir(self.settings, "language"), "Language packs (*.json *.qm)")
+        remember_dir(self.settings, "language", path)
+        if not path:
+            return
+        try:
+            pack = loc.install_pack(path)
+        except (loc.PackError, OSError) as exc:
+            QMessageBox.warning(self, "Install language pack", str(exc))
+            return
+        self.terminal_core.log("info", f"Language pack installed: {pack.name} ({pack.locale}).")
+        self.set_language(pack.locale)
 
     def _show_job_information(self) -> None:
         dialog = QDialog(self)
@@ -9738,6 +9837,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         layout.addWidget(self._hscroll(toolbar))  # scrolls sideways instead of widening the window (v4 Block 11)
 
         self.plotter = QtInteractor(panel)
+        use_front_right_view(self.plotter)  # v11 Block 1
         self.plotter.set_background(theme_color("viewport_bg"))
         self.plotter.show_grid(color=theme_color("grid"), xtitle="X", ytitle="Y", ztitle="Z")
         self.plotter.interactor.SetInteractorStyle(vtkInteractorStyleUser())
@@ -9760,6 +9860,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.orientation_widget.SetInteractor(self.plotter.render_window.GetInteractor())
         self.orientation_widget.AnimateOff()
         self.orientation_widget.SetEnabled(True)
+        self.triad_labels = TriadLabels(self.orientation_widget, self.plotter.renderer)
         self._style_orientation_triad()
 
         footer = QFrame()
@@ -9848,21 +9949,19 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         for setter, token in ((rep.SetXAxisColor, "axis_x"), (rep.SetYAxisColor, "axis_y"), (rep.SetZAxisColor, "axis_z")):
             value = theme_color(token).lstrip("#")
             setter(*(int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4)))
-        # v7 Block 8: the triad grows with Large text; its labels are bold with a dark outline
+        # v7 Block 8: the triad grows with Large text
         from basicam.theme import FONT
 
-        size = int(round(120 * float(FONT["scale"])))
+        scale = float(FONT["scale"])
+        size = int(round(120 * scale))
         try:
             rep.SetSize(size, size)
         except TypeError:
             pass
-        for getter in (rep.GetXPlusLabelProperty, rep.GetYPlusLabelProperty, rep.GetZPlusLabelProperty,
-                       rep.GetXMinusLabelProperty, rep.GetYMinusLabelProperty, rep.GetZMinusLabelProperty):
-            prop = getter()
-            prop.SetBold(True)
-            prop.SetFontSize(int(round(14 * float(FONT["scale"]))))
-            prop.SetShadow(True)  # a dark edge behind each letter
-            prop.SetShadowOffset(1, -1)
+        # v11 Block 1: bold outlined letters, no shadow (white on black, or black on white in light mode)
+        rgb = {token: tuple(c / 255.0 for c in self._hex_to_rgb(theme_color(token)))
+               for token in ("triad_label", "triad_label_outline")}
+        self.triad_labels.style(rgb["triad_label"], rgb["triad_label_outline"], int(round(17 * scale)), 2.0 * scale)
 
     def _style_view_overlay(self) -> None:
         """Normal / Axes over the 3D view: theme colours, sized to their (bold) text."""
@@ -10474,7 +10573,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         relation = next((r for r in self.sketch_workflow.relations if r.rel_id == self._repick_relation_id), None)
         self._repick_relation_id = None
         if relation is None or snap is None or snap.kind not in ("ModelVertex", "ModelEdge"):
-            self.statusBar().showMessage("No model vertex or edge there; re-pick cancelled.", 4000)
+            self.statusBar().showMessage("No model vertex or edge there; re-pick canceled.", 4000)
             return False
         self._push_history("Re-pick model reference")
         if snap.kind == "ModelVertex":
@@ -10719,7 +10818,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.rotate_axis.addItems(["Z", "X", "Y", "Two picked points"])
         rot_form.addRow("Axis", self.rotate_axis)
         self.pivot_mode = QComboBox()
-        self.pivot_mode.addItems(["Selection centre", "Last picked point", "Origin"])
+        self.pivot_mode.addItems(["Selection center", "Last picked point", "Origin"])
         rot_form.addRow("Pivot", self.pivot_mode)
         layout.addWidget(rot_box)
 
@@ -11194,6 +11293,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self._start_slot_from_selected_line()
 
     def _on_sketch_variant_changed(self, variant: str) -> None:
+        variant = source_text(variant)
         slot = hasattr(self, "sketch_kind") and self.sketch_kind.currentText() == "Slot"
         if slot and variant:
             self.settings.setValue("sketch/slot_ends", variant)
@@ -11348,7 +11448,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         if getattr(self, "_pattern_mouse", None):
             self._pattern_mouse = None
             self.plotter.remove_actor("pattern-ghosts", render=True)
-            self.statusBar().showMessage("Pattern cancelled.", 2000)
+            self.statusBar().showMessage("Pattern canceled.", 2000)
             return
         if getattr(self, "_pattern_focus", None):
             self.close_pattern_positions()
@@ -11358,14 +11458,14 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             return
         if getattr(self, "drag_mode", "") == "part_move":
             self._cancel_part_drag()
-            self.statusBar().showMessage("Move cancelled.", 2000)
+            self.statusBar().showMessage("Move canceled.", 2000)
             return
         if getattr(self, "_pending_dimension", None) is not None or getattr(self, "_editing_dimension", None) is not None:
             self._reject_dimension_modify()
             return
         if getattr(self, "_dim_picks", None):
             self._cancel_dimension()
-            self.statusBar().showMessage("Dimension cancelled.", 2000)
+            self.statusBar().showMessage("Dimension canceled.", 2000)
             return
         if self._dimension_tool_active():
             self.smart_dimension_btn.setChecked(False)
@@ -11384,7 +11484,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self._typed_value = ""
             self._hide_sketch_readout()
             self._refresh_scene(reset_camera=False)
-            self.statusBar().showMessage("Cancelled the sketch entity in progress.", 2500)
+            self.statusBar().showMessage("Canceled the sketch entity in progress.", 2500)
             return
         if self._sketch_tool_active():
             group = self.sketch_tool_group
@@ -11403,14 +11503,14 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self.feature_pick_active = False
             self.pick_feature_button.setChecked(False)
             self.pick_feature_button.setText("Pick sketch feature")
-            self.statusBar().showMessage("Cancelled picking.", 2000)
+            self.statusBar().showMessage("Canceled picking.", 2000)
             return
         if self.measure_active:
             self.measure_active = False
             self.measure_points.clear()
             self.measure_result.setText("Select Measure, then pick two points")
             self._refresh_scene(reset_camera=False)
-            self.statusBar().showMessage("Measurement cancelled.", 2000)
+            self.statusBar().showMessage("Measurement canceled.", 2000)
             return
         if self.sketch_mode.isChecked():
             self.sketch_mode.setChecked(False)
@@ -11576,6 +11676,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             button = QPushButton(text)
             button.clicked.connect(slot)
             layout.addWidget(button)
+        layout.addWidget(self._new_vm_checkbox())
         layout.addWidget(self._section_label("CYCLE TIME"))
         self.cycle_current_label = QLabel("Current operation: -")
         self.cycle_current_label.setWordWrap(True)
@@ -11619,13 +11720,13 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         layout.addWidget(self._section_label("NEW OPERATION"))
         self.operation_kind = QComboBox()
         self.operation_kind.addItems(["Rough", "Finish", "Pocket", "Profile", "Trace", "Drill", "Ream", "Tap", "Cut", "Engrave",
-                                      "Face", "Rough turn", "Finish turn", "Groove", "Part off", "Centre drill", "Thread"])
+                                      "Face", "Rough turn", "Finish turn", "Groove", "Part off", "Center drill", "Thread"])
         layout.addWidget(self.operation_kind)
         side_row = QHBoxLayout()
         self.profile_side_label = QLabel("Profile side")
         self.profile_side = QComboBox()
         self.profile_side.addItems(["Outside", "Inside", "On"])
-        self.profile_side.setToolTip("Outside or Inside: the tool runs beside the line by its radius; On: centred on it.")
+        self.profile_side.setToolTip("Outside or Inside: the tool runs beside the line by its radius; On: centered on it.")
         side_row.addWidget(self.profile_side_label)
         side_row.addWidget(self.profile_side, 1)
         layout.addLayout(side_row)
@@ -11929,6 +12030,10 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
     def _load_part_paths(self, paths: list[str], replace_workspace: bool) -> list:
         """Import one or more parts. Several parts: ask about material and thickness afterwards."""
+        with self._scene_held():  # v11 Block 4: one scene rebuild when everything is in place
+            return self._import_parts(paths, replace_workspace)
+
+    def _import_parts(self, paths: list[str], replace_workspace: bool) -> list:
         paths = [str(p) for p in paths if p]
         if not paths:
             return []
@@ -11943,9 +12048,14 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self.stock_material.setCurrentText(material_name)
         unit_factor = 25.4 if self.units.imported_as is LengthUnit.INCHES else 1.0
         loaded = []
-        for path in paths:
+        sizes = [max(Path(p).stat().st_size, 1) if Path(p).exists() else 1 for p in paths]
+        for number, path in enumerate(paths):
+            span = (sum(sizes[:number]) / sum(sizes), sum(sizes[:number + 1]) / sum(sizes))
             try:
-                loaded.append((path, load_part_geometry(path, unit_factor)))
+                loaded.append((path, load_with_progress(path, unit_factor, self, span=span)))
+            except ImportCancelled:
+                self.statusBar().showMessage("Import canceled.", 4000)
+                return []
             except Exception as error:
                 self._critical_box(self, "Import failed", f"{Path(path).name}: {error}")
         if not loaded:
@@ -11955,6 +12065,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self._reset_workspace()
         new_parts = []
         unsupported: list[str] = []
+        first_parts = not any(p.role is not PartRole.STOCK and p.mesh is not None and p.mesh.n_points for p in self.parts)
         for path, geometry in loaded:
             name = part_name if len(loaded) == 1 else Path(path).stem
             if not keep_file_coordinates:
@@ -11977,6 +12088,8 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self.parts.append(part)
             new_parts.append(part)
             unsupported.extend(getattr(geometry, "unsupported", None) or [])
+        if first_parts and not keep_file_coordinates:
+            self._set_part_zero_on_import(new_parts)
         if len(new_parts) > 1:
             self._ask_part_materials(new_parts, material_name)
         for part in new_parts:
@@ -12001,10 +12114,45 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             self._offer_nesting(new_parts)
         return new_parts
 
+    def _ask_part_zero(self, bounds) -> str:
+        """The five-point dialog; Cancel keeps the suggested point."""
+        last = str(self.settings.value("import/part_zero", DEFAULT_PART_ZERO) or DEFAULT_PART_ZERO)
+        unit = self.units.display.value
+        size = tuple(format_length(bounds[2 * i + 1] - bounds[2 * i], unit) for i in (0, 1))
+        dialog = PartZeroDialog(size, self._part_zero_wcs(), self._sheet_top_at_z0(), last, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return last if last in PART_ZERO_CHOICES else DEFAULT_PART_ZERO
+        self.settings.setValue("import/part_zero", dialog.choice())
+        return dialog.choice()
+
+    def _set_part_zero_on_import(self, parts: list) -> None:
+        """Put the chosen point of the first parts' bounding box at part zero, and plan where that is on the
+        machine for the active work offset. A work offset reported by a controller is never changed here."""
+        from basicam.importers import ImportedGeometry, offset_geometry
+
+        bounds = bounds_union([p.mesh.bounds for p in parts if p.mesh is not None and p.mesh.n_points])
+        if bounds is None:
+            return
+        choice, top = self._ask_part_zero(bounds), self._sheet_top_at_z0()
+        point = part_zero_point(bounds, choice, top)
+        for part in parts:
+            moved = offset_geometry(ImportedGeometry(part.mesh, part.brep_shape, part.solid_shape, part.edge_mesh,
+                                                     placement_offset=part.placement_offset), tuple(-v for v in point))
+            part.mesh, part.edge_mesh = moved.mesh, moved.edge_mesh
+            part.brep_shape, part.solid_shape = moved.brep_shape, moved.solid_shape
+            part.placement_offset = moved.placement_offset
+        size = [bounds[2 * i + 1] - bounds[2 * i] for i in range(3)]
+        corner = planned_corner(size, getattr(self, "current_machine", None), self._table_spec())
+        label = f"{PART_ZERO_CHOICES[choice][0].lower()}, {'top' if top else 'bottom'} face"
+        self.active_setup.part_zero_mpos = tuple(float(corner[i] + point[i] - bounds[2 * i]) for i in range(3))
+        self.active_setup.part_zero_note = f"{label} of the part"
+        self.active_setup.part_zero_planned = True
+        self.terminal_core.log("info", f"Part zero ({self._part_zero_wcs()}): {label} of the part.")
+
     def _ask_part_materials(self, parts: list, default_material: str) -> None:
         names = [p.name for p in parts]
         materials = self.material_store.names()
-        shared = SharedMaterialDialog(names, materials, default_material, self)
+        shared = SharedMaterialDialog(names, materials, default_material, self, library=self.material_store.list())
         if shared.exec() != QDialog.DialogCode.Accepted:
             return
         if shared.same:
@@ -12012,7 +12160,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
                 part.material = shared.material.currentText()
                 part.thickness_mm = float(shared.thickness.value())
             return
-        table = PartMaterialsDialog(names, materials, default_material, self)
+        table = PartMaterialsDialog(names, materials, default_material, self, library=self.material_store.list())
         if table.exec() != QDialog.DialogCode.Accepted:
             return
         for part, values in zip(parts, table.values()):
@@ -12114,7 +12262,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             return
         scale = 25.4 if self.units.imported_as is LengthUnit.INCHES else 1.0
         try:
-            geometry = load_part_geometry(path, scale)
+            geometry = load_with_progress(path, scale, self, "Importing stock")
         except Exception as error:
             self._critical_box(self, "Stock import failed", str(error))
             return
@@ -12229,12 +12377,12 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
                 kind="block", length=dims["X"], width=dims["Y"], thickness=dims["Z"],
                 material=self.stock_material.currentText(),
             )
-        dialog = StockDialog(spec, self.material_store.names(), self)
+        dialog = StockDialog(spec, self.material_store.names(), self, library=self.material_store.list())
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply_stock_spec(dialog.spec())
 
     def apply_stock_spec(self, spec: StockSpec) -> None:
-        QTimer.singleShot(0, self._apply_machine_visibility)  # sheet / plate stock shows nesting
+        QTimer.singleShot(0, self, self._apply_machine_visibility)  # sheet / plate stock shows nesting
         spec.top_at_z0 = self._sheet_top_at_z0()
         mesh = build_stock_mesh(spec)
         self._set_stock_geometry(f"Stock · {spec.kind}", mesh, None, imported=False)
@@ -12296,7 +12444,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
                      (part[2] + part[3]) / 2 - (billet[2] + billet[3]) / 2,
                      part[5] - billet[5])
             geometry = offset_geometry(geometry, shift)
-            self.terminal_core.log("info", f"Billet placed around {target.name}: centred in X / Y, tops flush "
+            self.terminal_core.log("info", f"Billet placed around {target.name}: centered in X / Y, tops flush "
                                            f"(moved {shift[0]:.3f}, {shift[1]:.3f}, {shift[2]:.3f} mm).")
         else:
             self.terminal_core.log("info", f"Billet assigned to {target.name} in the same coordinates.")
@@ -12506,15 +12654,33 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             return fallback
         return (qcolor.red(), qcolor.green(), qcolor.blue())
 
-    def _setup_color_for_feature(self, part_index: int, feature_id: int) -> str | None:
-        target_exact = f"Part {part_index + 1} · Feature {feature_id}"
+    def _setup_colors_by_feature(self) -> dict[int, str]:
+        """Face id -> colour of the first setup with an operation on that face."""
+        colors: dict[int, str] = {}
         for setup in self.setups:
             for op in setup.operations:
-                if op.target == target_exact or op.target.endswith(f"Feature {feature_id}"):
-                    return setup.color
-        return None
+                match = re.search(r"Feature (\d+)$", op.target or "")
+                if match:
+                    colors.setdefault(int(match.group(1)), setup.color)
+        return colors
+
+    def _cached_mesh(self, kind: str, mesh: pv.PolyData, build):
+        """``build(mesh)``, kept until the mesh changes (v11 Block 4: normals and edges of a large part are
+        not worked out again at every scene refresh)."""
+        cache = self.__dict__.setdefault("_display_cache", {})
+        alive = {self._vtk_address(p.mesh) for p in self.parts if p.mesh is not None}
+        for key in [k for k in cache if k[1] not in alive]:
+            del cache[key]
+        key = (kind, self._vtk_address(mesh))
+        stamp = (mesh.GetMTime(), mesh.n_cells, tuple(mesh.bounds))
+        if key not in cache or cache[key][0] != stamp:
+            cache[key] = (stamp, build(mesh))
+        return cache[key][1]
 
     def _build_smooth_display_mesh(self, mesh: pv.PolyData, smooth: bool) -> pv.PolyData:
+        return self._cached_mesh(f"surface-{bool(smooth)}", mesh, lambda m: self._smooth_display_mesh(m, smooth))
+
+    def _smooth_display_mesh(self, mesh: pv.PolyData, smooth: bool) -> pv.PolyData:
         display_mesh = mesh.copy(deep=True)
         if smooth and display_mesh.n_points > 0 and display_mesh.n_cells > 0:
             try:
@@ -12713,12 +12879,9 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         setup = setups[index]
         setup.part_zero_mpos = tuple(float(v) for v in (self.zero_reference_mpos or (0.0, 0.0, 0.0)))
         setup.part_zero_note = note
-        if getattr(self, "ui_mode", "design") == "machine" and hasattr(self, "plotter"):
-            try:
-                self._draw_zero_markers()
-                self.plotter.render()
-            except Exception:
-                pass
+        setup.part_zero_planned = False
+        if hasattr(self, "plotter"):
+            self._refresh_scene(reset_camera=False)  # the grid (machine zero) moves with the part zero
 
     def zero_work_axes(self, axes: str = "XYZ") -> bool:
         """Set part zero on some axes at the current position (G10 L20 P<n> of the active setup's
@@ -13039,9 +13202,10 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         base = max(self._scene_extent() * 0.4, 25.0)
         lengths = axis_lengths if axis_lengths is not None else (base, base, base)
         # v7 Block 8 halo; v8 Block 1: depth offsets so the colour is never covered by the halo or grid
+        zero = self._machine_zero_scene()  # v11 Block 2: the grid and its axes start at machine zero
         draw_axis_lines(self.plotter, lengths, self._axis_colors(), theme_color("axis_outline"),
-                        self._axis_line_width())
-        sphere = pv.Sphere(radius=base * 0.0075, center=(0, 0, 0))
+                        self._axis_line_width(), origin=zero)
+        sphere = pv.Sphere(radius=base * 0.0075, center=zero)
         actor = self.plotter.add_mesh(
             sphere, color=theme_color("origin"), smooth_shading=True, name="origin-point", pickable=False
         )
@@ -13058,14 +13222,14 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         return 10 * magnitude
 
     def _grid_bounds_and_labels(self) -> tuple[list[float], list[int]]:
-        """Grid bounds on round multiples of one step so the grid always contains/starts at 0."""
+        """Grid bounds (machine coordinates) on round multiples of one step; the grid always contains 0."""
         lows = np.zeros(3)
         highs = np.zeros(3)
         axis_len = max(self._scene_extent() * 0.4, 25.0)
         highs[:] = axis_len
         for part in self.parts:
             if part.mesh is not None and part.mesh.n_cells > 0:
-                b = np.asarray(part.mesh.bounds, dtype=float)
+                b = np.asarray(part.mesh.bounds, dtype=float) - np.repeat(self._machine_zero_scene(), 2)
                 lows = np.minimum(lows, b[0::2])
                 highs = np.maximum(highs, b[1::2])
         step = self._nice_step(float((highs - lows).max()))
@@ -13081,7 +13245,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         return bounds, labels
 
     def _grid_wall_lines(self, bounds: list[float], step: float) -> pv.PolyData:
-        """Grid lines on the three walls at the lower bounds.
+        """Grid lines on the floor, the left wall and the back wall (Y+), behind the part in the front-right view.
 
         Segments that lie on a positive coloured axis are left out so only the coloured
         axis line exists there; the negative side of an axis keeps its grey grid line.
@@ -13089,6 +13253,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         lo = np.array(bounds[0::2], dtype=float)
         hi = np.array(bounds[1::2], dtype=float)
         ticks = [np.arange(lo[k], hi[k] + step / 2, step) for k in range(3)]
+        wall_at = (lo[0], hi[1], lo[2])
         points: list[np.ndarray] = []
         cells: list[int] = []
         seen: set[tuple] = set()
@@ -13115,13 +13280,13 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             u, v = [k for k in range(3) if k != wall]
             for t in ticks[u]:
                 a, b = np.zeros(3), np.zeros(3)
-                a[wall] = b[wall] = lo[wall]
+                a[wall] = b[wall] = wall_at[wall]
                 a[u] = b[u] = t
                 a[v], b[v] = lo[v], hi[v]
                 add_segment(a, b)
             for t in ticks[v]:
                 a, b = np.zeros(3), np.zeros(3)
-                a[wall] = b[wall] = lo[wall]
+                a[wall] = b[wall] = wall_at[wall]
                 a[v] = b[v] = t
                 a[u], b[u] = lo[u], hi[u]
                 add_segment(a, b)
@@ -13137,7 +13302,9 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             step = (bounds[1] - bounds[0]) / max(labels[0] - 1, 1)
             self._add_origin_axes((bounds[1], bounds[3], bounds[5]))
             lines = self._grid_wall_lines(bounds, step)
+            zero = self._machine_zero_scene()
             if lines.n_cells:
+                lines.points = np.asarray(lines.points) + zero
                 actor = self.plotter.add_mesh(
                     lines, color=theme_color("grid"), line_width=GRID_LINE_WIDTH, name="reference-grid", pickable=False
                 )
@@ -13147,7 +13314,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             # VTK's cube axes are kept only for the number labels: no grid, axis lines hidden.
             self.plotter.show_grid(
                 grid=False, color=theme_color("grid_label"), xtitle="X", ytitle="Y", ztitle="Z",
-                bounds=bounds, n_xlabels=labels[0], n_ylabels=labels[1], n_zlabels=labels[2],
+                bounds=list(np.asarray(bounds) + np.repeat(zero, 2)), axes_ranges=bounds, n_xlabels=labels[0], n_ylabels=labels[1], n_zlabels=labels[2],
                 minor_ticks=False, fmt="%g", font_size=self._grid_font_px(),
             )
             cube = self.plotter.renderer.cube_axes_actor
@@ -13347,6 +13514,18 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         if render:
             self.plotter.render()
 
+    def _queue_lighting(self) -> None:
+        """Lighting sliders: one update per short pause, never one render per slider step, and none while an
+        import is building the scene (the rebuild applies the lighting itself)."""
+        timer = getattr(self, "_lighting_timer", None)
+        if timer is None:
+            timer = self._lighting_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(40)
+            timer.timeout.connect(lambda: None if getattr(self, "_scene_hold", 0) else self._apply_lighting())
+        if not timer.isActive():
+            timer.start()
+
     def _show_lighting_panel(self) -> None:
         """Non-modal sliders for brightness, contrast and light direction."""
         panel = getattr(self, "_lighting_panel", None)
@@ -13375,7 +13554,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             def changed(value, k=key, r=readout, s=suffix):
                 r.setText(f"{value}{s}")
                 self.settings.setValue(f"view/light_{k}", int(value))
-                self._apply_lighting()
+                self._queue_lighting()
 
             slider.valueChanged.connect(changed)
             row = QHBoxLayout()
@@ -13396,6 +13575,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
     def _on_display_mode_changed(self, mode: str) -> None:
         """Through-selection is only offered when hidden geometry can be seen."""
+        mode = source_text(mode)
         see_through = not mode_flags(mode).show_surface or mode_flags(mode).opacity < 1.0 or mode_flags(mode).surface_is_mask
         if hasattr(self, "through_toggle"):
             self.through_toggle.setEnabled(see_through)
@@ -13449,7 +13629,51 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         except Exception as error:  # rendering helper only; scene still shows visible edges
             self.terminal_core.log("warning", f"Hidden-line overlay unavailable: {error}")
 
+    def _queue_scene_refresh(self) -> None:
+        """One scene refresh on the next event-loop pass, however many changes asked for it."""
+        if getattr(self, "_scene_refresh_queued", False):
+            return
+        self._scene_refresh_queued = True
+
+        def run() -> None:
+            self._scene_refresh_queued = False
+            self._refresh_scene(reset_camera=False)
+
+        QTimer.singleShot(0, self, run)
+
+    @contextmanager
+    def _scene_held(self):
+        """Scene rebuilds, lighting changes and renders asked for inside are done once, at the end."""
+        self._scene_hold = getattr(self, "_scene_hold", 0) + 1
+        timer = getattr(self.plotter, "render_timer", None)  # pyvistaqt renders five times a second on its own
+        if timer is not None and self._scene_hold == 1:
+            timer.stop()
+        try:
+            yield
+        finally:
+            self._scene_hold -= 1
+            if self._scene_hold == 0:
+                if timer is not None:
+                    timer.start()
+                wanted, self._scene_wanted = getattr(self, "_scene_wanted", None), None
+                if wanted is not None:
+                    self._refresh_scene(reset_camera=wanted)
+
     def _refresh_scene(self, reset_camera: bool = True) -> None:
+        if getattr(self, "_scene_hold", 0):
+            self._scene_wanted = bool(reset_camera or getattr(self, "_scene_wanted", None))
+            return
+        # every add_mesh would render the whole scene again: draw once, when all actors are in
+        self.plotter.suppress_rendering = True
+        try:
+            self._rebuild_scene()
+            if reset_camera:
+                self.plotter.reset_camera()
+        finally:
+            self.plotter.suppress_rendering = False
+        self.plotter.render()
+
+    def _rebuild_scene(self) -> None:
         self.plotter.clear()
         self.dataset_part_indexes.clear()
         self.stock_dataset_keys.clear()
@@ -13481,31 +13705,24 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             cell_colors = np.tile(default_grey, (mesh.n_cells, 1))
 
             if "feature_id" in mesh.cell_data:
-                fids = mesh.cell_data["feature_id"]
-                for fid in np.unique(fids):
-                    setup_hex = self._setup_color_for_feature(part_index, int(fid))
-                    if setup_hex:
-                        cell_colors[fids == fid] = np.array(
-                            self._hex_to_rgb(setup_hex), dtype=np.uint8
-                        )
+                fids = np.asarray(mesh.cell_data["feature_id"])
+                for fid, setup_hex in self._setup_colors_by_feature().items():  # only the faces with operations
+                    cell_colors[fids == fid] = np.array(self._hex_to_rgb(setup_hex), dtype=np.uint8)
 
-            active_cells: set[int] = set(self.selected_cells.get(part_index, set()))
+            chosen = self.selected_cells.get(part_index, set())
+            active_cells = np.fromiter(chosen, dtype=np.int64, count=len(chosen))
             if (
                 self.selected_feature is not None
                 and self.selected_feature[0] == part_index
                 and "feature_id" in mesh.cell_data
             ):
-                active_cells.update(
-                    int(idx)
-                    for idx in np.flatnonzero(mesh.cell_data["feature_id"] == self.selected_feature[1])
-                )
-            if active_cells:
+                active_cells = np.concatenate(
+                    [active_cells, np.flatnonzero(mesh.cell_data["feature_id"] == self.selected_feature[1])])
+            if active_cells.size:
                 sel_rgb = np.array(
                     self._hex_to_rgb(theme_color("selection")), dtype=np.uint8
                 )
-                valid_idx = [i for i in active_cells if 0 <= i < mesh.n_cells]
-                if valid_idx:
-                    cell_colors[valid_idx] = sel_rgb
+                cell_colors[active_cells[(active_cells >= 0) & (active_cells < mesh.n_cells)]] = sel_rgb
 
             if show_surface:
                 display_mesh = self._build_smooth_display_mesh(mesh, smooth=flags.lighting)
@@ -13537,7 +13754,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
                 edge_source = (
                     part_model.edge_mesh
                     if has_brep_edges
-                    else self._extract_non_coplanar_edges(mesh)
+                    else self._cached_mesh("edges", mesh, self._extract_non_coplanar_edges)
                 )
                 if edge_source is not None and edge_source.n_cells > 0:
                     self.dataset_part_indexes[self._vtk_address(edge_source)] = part_index
@@ -13556,14 +13773,11 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self._draw_turning_side_view()
         self._draw_schematic_path()
         self._draw_ghost_tool()
+        self._draw_virtual_machine()
         self._draw_keep_out_fixtures()
         self._draw_machine_table()
         self._draw_zero_markers()
         self._apply_lighting(render=False)
-
-        if reset_camera:
-            self.plotter.reset_camera()
-        self.plotter.render()
         
     def _prompt_import_metadata(self, default_part_name: str, replace_workspace: bool) -> tuple[str, str, str, bool] | None:
         dialog = QDialog(self)
@@ -13583,20 +13797,8 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         form.addRow("Part name", part_input)
 
         material_combo = QComboBox()
-        material_combo.addItems(
-            [
-                "Aluminum",
-                "Brass",
-                "Bronze",
-                "Mild steel",
-                "Stainless steel",
-                "Plastic",
-                "Wood (soft)",
-                "Wood (hard)",
-                "Other",
-                "Unspecified",
-            ]
-        )
+        material_combo.addItems(self.material_store.names())
+        make_searchable(material_combo, self.material_store.list())
         current_mat = self.stock_material.currentText()
         if current_mat and material_combo.findText(current_mat) >= 0:
             material_combo.setCurrentText(current_mat)
@@ -13627,7 +13829,8 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         job_name = job_input.text().strip() or (
             default_part_name if (replace_workspace or unnamed) else current) or "Untitled job"
         part_name = part_input.text().strip() or default_part_name
-        return job_name, part_name, material_combo.currentText(), keep_coordinates.isChecked()
+        material = self.material_store.get(material_combo.currentText())
+        return job_name, part_name, material.name if material is not None else "Unspecified", keep_coordinates.isChecked()
 
     def _draw_schematic_path(self) -> None:
         if not self._has_any_operations() or not self.parts:
@@ -13951,7 +14154,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             f"These sketches have no tool path:\n\n{names}\n\nMark all untooled sketches as Future operation and proceed?",
         )
         if answer != QMessageBox.StandardButton.Yes:
-            self.terminal_core.log("warning", "Generation cancelled: untooled sketches.")
+            self.terminal_core.log("warning", "Generation canceled: untooled sketches.")
             return False
         self._push_history("Mark untooled sketches as Future operation")
         mark_future(blocking)
@@ -14046,6 +14249,10 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             recommended_rpm=rec.rpm,
         )
 
+    def _post_dialect(self) -> str:
+        machine = getattr(self, "current_machine", None)
+        return str((getattr(machine, "post", None) or {}).get("dialect", "grbl"))
+
     def export_gcode(self, single_op_ref: tuple[int, int] | None = None) -> None:
         if isinstance(single_op_ref, bool):  # QAction.triggered(bool)
             single_op_ref = None
@@ -14062,7 +14269,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         remember_dir(self.settings, "gcode", path)
         if not path:
             return
-        Path(path).write_text(gcode_text, encoding="utf-8")
+        Path(path).write_text(apply_dialect(gcode_text, self._post_dialect()), encoding="utf-8")
         self.statusBar().showMessage(f"Exported G-code to {Path(path).name}", 5000)
     def recognize_dynamic_features(self):
         part_meshes = list(getattr(self, "part_meshes", []))
@@ -14323,6 +14530,9 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             indexed = bool(getattr(self.current_machine, "indexed_holders", False)) if self.current_machine else None
             return tool_change_block(changer, table, tool_name, safe_z, inches, indexed=indexed)
 
+        post = {**POSTS["grbl"], **(getattr(self.current_machine, "post", None) or {})}  # v11 Block 6
+        self.post_compiler.spec.program_header = list(post["header"])
+        self.post_compiler.spec.program_footer = list(post["footer"])
         program = self.post_compiler.compile_segments(
             all_segments,
             units_code=str(settings.units_mode),
@@ -14426,7 +14636,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         return export_cam_package(
             out_dir=out_dir,
             job_name=getattr(self, "job_name", "Untitled job"),
-            gcode_text=gcode_text,
+            gcode_text=apply_dialect(gcode_text, self._post_dialect()),
             setup_sheet_md=md_text,
             setup_sheet_json=json_data,
             collision_report=collision_report,
@@ -14576,7 +14786,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.statusBar().showMessage(f"Created {self.active_setup.name} ({orient})", 4000)
 
     def _on_setup_orientation_changed(self, orientation: str) -> None:
-        self.active_setup.orientation = orientation
+        self.active_setup.orientation = source_text(orientation)
         self._refresh_operation_stack()
 
     def _apply_selection_to_active_setup(self) -> None:
@@ -15451,6 +15661,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
 
 
     def set_standard_view(self, name: str) -> None:
+        name = source_text(name)
         directions = {
             "Front": ((0, -1, 0), (0, 0, 1)),
             "Back": ((0, 1, 0), (0, 0, 1)),
@@ -15458,7 +15669,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
             "Right": ((1, 0, 0), (0, 0, 1)),
             "Top": ((0, 0, 1), (0, 1, 0)),
             "Bottom": ((0, 0, -1), (0, 1, 0)),
-            "Isometric": ((1, -1, 1), (0, 0, 1)),
+            "Isometric": (ISOMETRIC_DIRECTION, (0, 0, 1)),
         }
         if name not in directions:
             return
@@ -15480,6 +15691,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self.plotter.render()
 
     def set_work_plane(self, name: str) -> None:
+        name = source_text(name)
         origin = (
             np.asarray(self.active_setup.origin_mm, dtype=float)
             if hasattr(self, "active_setup")
@@ -16528,7 +16740,7 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         self._refresh_sketch_tree()
         self._refresh_scene(reset_camera=False)
         self.plotter.interactor.setFocus()
-        self.statusBar().showMessage("Dimension cancelled.", 2000)
+        self.statusBar().showMessage("Dimension canceled.", 2000)
 
     def _ask_driven_dimension(self) -> bool:
         """An over-defining dimension: True = make it driven, False = leave it driving (SOLIDWORKS)."""
@@ -16718,12 +16930,12 @@ class BasiCAMWindow(SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, Connect
         axis = u2 - u1
         length = float(np.linalg.norm(axis))
         if length < 1e-6:
-            self.statusBar().showMessage("The slot's two centres are at the same place.", 4000)
+            self.statusBar().showMessage("The slot's two centers are at the same place.", 4000)
             return None
         normal = np.array([-axis[1], axis[0]]) / length
         half = abs(float(np.dot(uw - u1, normal)))
         if half < 1e-6:
-            self.statusBar().showMessage("Move the third click off the slot's centre line to set its width.", 4000)
+            self.statusBar().showMessage("Move the third click off the slot's center line to set its width.", 4000)
             return None
         square = self.sketch_variant.currentText().startswith("Square") if hasattr(self, "sketch_variant") else False
         corner = 0.0
@@ -17700,6 +17912,9 @@ def main() -> int:
 
         app.setWindowIcon(QIcon(str(icon_path)))
     app.setFont(QFont("Segoe UI", 10))
+    from basicam import localization
+
+    localization.activate(app, QSettings("BasiCAM", "BasiCAM CNC"))
     window = BasiCAMWindow()
     window.show_main_window()
     QTimer.singleShot(0, window.run_first_run_if_needed)  # v10 Block 11: the first-run wizard, once

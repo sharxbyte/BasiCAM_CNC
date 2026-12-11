@@ -138,6 +138,10 @@ class CutChart:
 
     def lookup(self, process: str, material: str, thickness_mm: float) -> ProcessParams:
         same = [r for r in self.rows() if r.process == process and r.material == material]
+        from basicam.materials import cutting_material
+
+        if not same and cutting_material(material) is not None:  # v11 Block 5: carbon and tool steels start from mild steel
+            same = [r for r in self.rows() if r.process == process and r.material == "Mild steel"]
         if not same:
             same = [r for r in self.rows() if r.process == process]
         if not same:

@@ -93,6 +93,7 @@ def nuitka_command(version: str, diagnostic: bool) -> list[str]:
         cmd += ["--include-module=win32com.client", "--include-module=pythoncom", "--include-module=pywintypes"]
     for name in DATA_FILES:
         cmd.append(f"--include-data-files={ROOT / name}={name}")
+    cmd.append(f"--include-data-dir={ROOT / 'locales'}=locales")
     cmd.append(str(ROOT / "basicam" / "__main__.py"))
     return cmd
 

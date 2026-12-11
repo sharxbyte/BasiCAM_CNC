@@ -109,7 +109,7 @@ def throw_problems(stock_diameter: float, eccentric, throw_mm: float, clamp_min:
     problems = []
     swing = stock_diameter + 2.0 * offset
     if swing > throw_mm + 1e-9:
-        problems.append(f"Off-centre by {offset:.3f} mm the stock swings {swing:.2f} mm, more than the {throw_mm:g} mm throw.")
+        problems.append(f"Off-center by {offset:.3f} mm the stock swings {swing:.2f} mm, more than the {throw_mm:g} mm throw.")
     if not (clamp_min - 1e-9 <= stock_diameter <= clamp_max + 1e-9):
         problems.append(f"The chuck grips {clamp_min:g}-{clamp_max:g} mm, not {stock_diameter:g} mm.")
     return problems

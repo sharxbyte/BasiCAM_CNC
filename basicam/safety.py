@@ -14,12 +14,16 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QVBoxLayout,
 )
+
+from basicam.mesh_solid import MESH_TOLERANCE_MM
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,7 @@ NEVER_OVERRIDABLE: frozenset[str] = frozenset(
 )
 
 BEGINNER_KEY = "ui/beginner_mode"
+MESH_TOLERANCE_KEY = "import/mesh_tolerance_mm"
 FIRST_RUN_DONT_ASK_KEY = "first_run/dont_ask_again"
 
 
@@ -133,6 +138,15 @@ def apply_first_run_answer(settings, new_user: bool, dont_ask_again: bool) -> No
         settings.setValue(FIRST_RUN_DONT_ASK_KEY, True)
 
 
+def mesh_tolerance_setting(settings) -> float:
+    """How far a solid made from an STL may be from the mesh (mm)."""
+    try:
+        value = float(settings.value(MESH_TOLERANCE_KEY, MESH_TOLERANCE_MM))
+    except (TypeError, ValueError):
+        return MESH_TOLERANCE_MM
+    return min(max(value, 0.0), MESH_TOLERANCE_MM)
+
+
 class AdvancedSettingsDialog(QDialog):
     """One checkbox per gate, each with its warning and an acknowledgement box."""
 
@@ -171,6 +185,19 @@ class AdvancedSettingsDialog(QDialog):
         )
         not_gates.setWordWrap(True)
         layout.addWidget(not_gates)
+        precision = QGroupBox("Mesh to solid precision")
+        form = QFormLayout(precision)
+        self.mesh_tolerance = QDoubleSpinBox()
+        self.mesh_tolerance.setDecimals(5)
+        self.mesh_tolerance.setSingleStep(0.0005)
+        self.mesh_tolerance.setRange(0.0, MESH_TOLERANCE_MM)
+        self.mesh_tolerance.setSuffix(" mm")
+        self.mesh_tolerance.setSpecialValueText("Exact")
+        self.mesh_tolerance.setValue(mesh_tolerance_setting(gates.settings))
+        self.mesh_tolerance.setToolTip("How far a solid made from an STL may be from the mesh. A smaller value keeps more "
+                                       "facets and takes longer; the largest is 0.00254 mm (0.0001 in).")
+        form.addRow("Largest deviation", self.mesh_tolerance)
+        layout.addWidget(precision)
         self.reset_button = QPushButton("Reset all to safe")
         self.reset_button.setToolTip("Switch every override off and clear the acknowledgements.")
         self.reset_button.clicked.connect(self.reset_to_safe)
@@ -195,6 +222,7 @@ class AdvancedSettingsDialog(QDialog):
     def apply(self) -> None:
         for key, gate in self.gate_boxes.items():
             self.gates.set_allowed(key, gate.isChecked(), acknowledged=self.ack_boxes[key].isChecked())
+        self.gates.settings.setValue(MESH_TOLERANCE_KEY, self.mesh_tolerance.value())
 
     def _save(self) -> None:
         self.apply()

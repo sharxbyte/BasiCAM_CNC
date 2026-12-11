@@ -9,10 +9,24 @@ import pyvista as pv
 import trimesh
 
 
+from basicam.mesh_solid import MESH_TOLERANCE_MM, mesh_to_solid
+
 SUPPORTED_SUFFIXES = {".sldprt", ".step", ".stp", ".igs", ".iges", ".stl", ".dxf", ".dwg"}
 HANDLED_DXF_TYPES = {"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE"}
 
 _dwg_converter_path: str | None = None
+_mesh_tolerance_mm = MESH_TOLERANCE_MM
+
+
+def _quiet(_step: str, _done: float, _until: float | None = None, _seconds: float = 0.0) -> None:
+    """Default progress report. ``done`` is the share of the whole import finished at the start of ``step``;
+    a step that cannot report from inside also gives where it ends and about how long it takes."""
+
+
+def set_mesh_tolerance(mm: float | None) -> None:
+    """How far a solid made from a mesh may be from that mesh (Options > Settings > Advanced)."""
+    global _mesh_tolerance_mm
+    _mesh_tolerance_mm = min(max(float(MESH_TOLERANCE_MM if mm is None else mm), 0.0), MESH_TOLERANCE_MM)
 
 
 def set_dwg_converter(path: str | None) -> None:
@@ -31,6 +45,7 @@ class ImportedGeometry:
     native_brep: bool = False
     unsupported: list[str] | None = None  # drawing entity types that were not imported
     placement_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)  # translation applied by place_at_origin
+    min_corner: tuple[float, float, float] | None = None  # exact low corner when already measured (import worker)
 
     @property
     def geometry_type(self) -> str:
@@ -45,7 +60,8 @@ def load_part(path: str | Path, millimeters_per_unit: float) -> pv.PolyData:
     return load_part_geometry(path, millimeters_per_unit).mesh
 
 
-def load_part_geometry(path: str | Path, millimeters_per_unit: float) -> ImportedGeometry:
+def load_part_geometry(path: str | Path, millimeters_per_unit: float, report=_quiet) -> ImportedGeometry:
+    """``report`` is told what is being done and how far the import is (see ``_quiet``)."""
     source = Path(path)
     suffix = source.suffix.lower()
     brep_shape = None
@@ -55,6 +71,7 @@ def load_part_geometry(path: str | Path, millimeters_per_unit: float) -> Importe
     solid_conversion_message = ""
     unsupported: list[str] | None = None
 
+    report("Reading the file", 0.0)
     if suffix == ".stl":
         imported = trimesh.load(source, force="mesh")
         if isinstance(imported, trimesh.Scene):
@@ -65,8 +82,12 @@ def load_part_geometry(path: str | Path, millimeters_per_unit: float) -> Importe
             (np.full(len(imported.faces), 3, dtype=np.int64), imported.faces)
         ).ravel()
         part = pv.PolyData(imported.vertices, faces)
-        part.cell_data["feature_id"] = group_planar_facets(imported)
-        solid_shape, solid_conversion_message = _mesh_to_solid(imported)
+        step = f"Grouping {len(imported.faces):,} triangles into faces"
+        report(step, 0.05)
+        part.cell_data["feature_id"] = group_planar_facets(imported, report=lambda f: report(step, 0.05 + 0.2 * f))
+        solid_shape, solid_conversion_message = mesh_to_solid(
+            imported, _mesh_tolerance_mm / max(float(millimeters_per_unit), 1e-12),
+            lambda text, f: report(text, 0.25 + 0.65 * f))
         brep_shape = solid_shape
     elif suffix == ".dxf":
         part, unsupported = _dxf_document_to_mesh(ezdxf.readfile(source))
@@ -74,12 +95,12 @@ def load_part_geometry(path: str | Path, millimeters_per_unit: float) -> Importe
         part, unsupported = _dxf_document_to_mesh(_read_dwg(source))
         solid_conversion_message = "Converted from DWG with the ODA File Converter."
     elif suffix in {".step", ".stp", ".igs", ".iges"}:
-        part, brep_shape, edge_mesh = _load_open_cascade(source)
+        part, brep_shape, edge_mesh = _load_open_cascade(source, report)
         native_brep = True
         if _contains_solid(brep_shape):
             solid_shape = brep_shape
     elif suffix == ".sldprt":
-        geometry = _load_sldprt(source, millimeters_per_unit)
+        geometry = _load_sldprt(source, millimeters_per_unit, report)
         return geometry
     else:
         raise ValueError(
@@ -189,7 +210,17 @@ def _dxf_document_to_mesh(document) -> tuple[pv.PolyData, list[str]]:
     return part, [f"{kind} × {count}" for kind, count in sorted(skipped.items())]
 
 
-def _load_open_cascade(path: Path) -> tuple[pv.PolyData, object, pv.PolyData]:
+def _count(shape, kind) -> int:
+    from OCP.TopExp import TopExp_Explorer
+
+    explorer, count = TopExp_Explorer(shape, kind), 0
+    while explorer.More():
+        count += 1
+        explorer.Next()
+    return count
+
+
+def _load_open_cascade(path: Path, report=_quiet) -> tuple[pv.PolyData, object, pv.PolyData]:
     try:
         from OCP.BRep import BRep_Tool
         from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -208,16 +239,22 @@ def _load_open_cascade(path: Path) -> tuple[pv.PolyData, object, pv.PolyData]:
             "Install the project's declared dependencies and retry."
         ) from error
 
+    megabytes = path.stat().st_size / 1e6  # sets how long the native calls below are expected to take
+    report("Reading the file", 0.0, 0.14, 0.06 * megabytes)
     reader = IGESControl_Reader() if path.suffix.lower() in {".igs", ".iges"} else STEPControl_Reader()
     if reader.ReadFile(str(path)) != IFSelect_RetDone:
         raise ValueError(f"Open CASCADE could not read {path.name}.")
+    report("Building the solids and surfaces", 0.14, 0.45, 0.12 * megabytes)
     if reader.TransferRoots() == 0:
         raise ValueError(f"No geometry could be transferred from {path.name}.")
     shape = reader.OneShape()
     if shape.IsNull():
         raise ValueError(f"{path.name} contains no usable solid or surface geometry.")
 
+    report("Meshing the surfaces", 0.45, 0.52, 0.02 * megabytes)
     BRepMesh_IncrementalMesh(shape, 0.1, False, 0.35, True)
+    report("Collecting faces and edges", 0.52)
+    face_total, edge_total = max(_count(shape, TopAbs_FACE), 1), max(_count(shape, TopAbs_EDGE), 1)
     points: list[tuple[float, float, float]] = []
     faces: list[int] = []
     feature_ids: list[int] = []
@@ -244,10 +281,16 @@ def _load_open_cascade(path: Path) -> tuple[pv.PolyData, object, pv.PolyData]:
                 faces.extend((3, start + first - 1, start + second - 1, start + third - 1))
                 feature_ids.append(feature_id)
         feature_id += 1
+        if feature_id % 500 == 0:
+            report("Collecting faces and edges", 0.52 + 0.18 * min(feature_id / face_total, 1.0))
         explorer.Next()
 
     edge_explorer = TopExp_Explorer(shape, TopAbs_EDGE)
+    edge_number = 0
     while edge_explorer.More():
+        edge_number += 1
+        if edge_number % 1000 == 0:
+            report("Collecting faces and edges", 0.70 + 0.12 * min(edge_number / edge_total, 1.0))
         edge = TopoDS.Edge(edge_explorer.Current())
         curve = BRepAdaptor_Curve(edge)
         first_parameter = curve.FirstParameter()
@@ -273,7 +316,7 @@ def _load_open_cascade(path: Path) -> tuple[pv.PolyData, object, pv.PolyData]:
     return part, shape, edge_mesh
 
 
-def group_planar_facets(mesh: trimesh.Trimesh, angle_deg: float = 1.0) -> np.ndarray:
+def group_planar_facets(mesh: trimesh.Trimesh, angle_deg: float = 1.0, report=lambda _f: None) -> np.ndarray:
     """One face id per triangle: edge-connected triangles whose normals stay within
     ``angle_deg`` of the group's first triangle form one planar face. Curved areas
     therefore stay small groups (the seed normal stops the drift)."""
@@ -293,6 +336,8 @@ def group_planar_facets(mesh: trimesh.Trimesh, angle_deg: float = 1.0) -> np.nda
         neighbours[b].append(a)
     next_label = 0
     for seed in range(count):
+        if seed % 5000 == 0:
+            report(seed / count)
         if labels[seed] >= 0:
             continue
         seed_normal = normals[seed]
@@ -324,26 +369,25 @@ def _brep_min_corner(shape: object) -> np.ndarray | None:
 
 
 def translate_solid_shape(shape: object, offset) -> object:
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    """Moved through its location: the geometry is shared, so this is instant for any number of faces."""
+    from OCP.TopLoc import TopLoc_Location
     from OCP.gp import gp_Trsf, gp_Vec
 
     transform = gp_Trsf()
     transform.SetTranslation(gp_Vec(float(offset[0]), float(offset[1]), float(offset[2])))
-    return BRepBuilderAPI_Transform(shape, transform, True).Shape()
+    return shape.Moved(TopLoc_Location(transform))
 
 
 def place_at_origin(geometry: ImportedGeometry) -> ImportedGeometry:
     """Move mesh, edge mesh and B-rep so the bounding-box minimum corner is at (0, 0, 0)."""
-    corner = _brep_min_corner(geometry.brep_shape) if geometry.brep_shape is not None else None
-    if corner is None:
-        if geometry.mesh is None or geometry.mesh.n_points == 0:
-            return geometry
-        bounds = geometry.mesh.bounds
-        corner = np.array([bounds[0], bounds[2], bounds[4]], dtype=float)
-    return offset_geometry(geometry, -corner)
+    if geometry.brep_shape is None and (geometry.mesh is None or geometry.mesh.n_points == 0):
+        return geometry
+    return offset_geometry(geometry, -geometry_min_corner(geometry))
 
 
 def geometry_min_corner(geometry: ImportedGeometry) -> np.ndarray:
+    if geometry.min_corner is not None:
+        return np.asarray(geometry.min_corner, dtype=float)
     corner = _brep_min_corner(geometry.brep_shape) if geometry.brep_shape is not None else None
     if corner is None:
         bounds = geometry.mesh.bounds
@@ -380,6 +424,7 @@ def offset_geometry(geometry: ImportedGeometry, offset) -> ImportedGeometry:
         geometry.native_brep,
         geometry.unsupported,
         tuple(float(a + b) for a, b in zip(geometry.placement_offset, offset)),
+        None if geometry.min_corner is None else tuple(float(a + b) for a, b in zip(geometry.min_corner, offset)),
     )
 
 
@@ -401,77 +446,7 @@ def _contains_solid(shape: object) -> bool:
     return TopExp_Explorer(shape, TopAbs_SOLID).More()
 
 
-def _mesh_to_solid(mesh: trimesh.Trimesh) -> tuple[object | None, str]:
-    maximum_faces = 100_000
-    if not mesh.is_watertight:
-        return None, "Mesh is open or non-manifold; kept as a mesh."
-    if not mesh.is_winding_consistent:
-        return None, "Mesh face winding is inconsistent; kept as a mesh."
-    if len(mesh.faces) > maximum_faces:
-        return None, (
-            f"Mesh has {len(mesh.faces):,} faces; automatic solid conversion is limited to "
-            f"{maximum_faces:,} faces to avoid excessive import time and memory."
-        )
-
-    try:
-        from OCP.BRepBuilderAPI import (
-            BRepBuilderAPI_MakeFace,
-            BRepBuilderAPI_MakePolygon,
-            BRepBuilderAPI_MakeSolid,
-            BRepBuilderAPI_Sewing,
-        )
-        from OCP.BRepCheck import BRepCheck_Analyzer
-        from OCP.BRep import BRep_Builder
-        from OCP.TopAbs import TopAbs_SHELL
-        from OCP.TopExp import TopExp_Explorer
-        from OCP.TopoDS import TopoDS, TopoDS_Compound
-        from OCP.gp import gp_Pnt
-    except ImportError as error:
-        return None, f"Open CASCADE unavailable for mesh solidification: {error}"
-
-    tolerance = max(float(np.linalg.norm(mesh.extents)) * 1e-8, 1e-7)
-    sewing = BRepBuilderAPI_Sewing(tolerance)
-    try:
-        for triangle in mesh.faces:
-            polygon = BRepBuilderAPI_MakePolygon()
-            for vertex_index in triangle:
-                point = mesh.vertices[int(vertex_index)]
-                polygon.Add(gp_Pnt(float(point[0]), float(point[1]), float(point[2])))
-            polygon.Close()
-            face_builder = BRepBuilderAPI_MakeFace(polygon.Wire())
-            if not face_builder.IsDone():
-                return None, "A mesh facet could not be represented as a planar B-rep face."
-            sewing.Add(face_builder.Face())
-
-        sewing.Perform()
-        sewed_shape = sewing.SewedShape()
-        shell_explorer = TopExp_Explorer(sewed_shape, TopAbs_SHELL)
-        if not shell_explorer.More():
-            return None, "Mesh facets did not sew into a closed shell; kept as a mesh."
-        if sewing.NbFreeEdges() or sewing.NbMultipleEdges():
-            return None, "Mesh did not sew into a manifold shell; kept as a mesh."
-        solids = []
-        while shell_explorer.More():
-            shell = TopoDS.Shell(shell_explorer.Current())
-            solid = BRepBuilderAPI_MakeSolid(shell).Solid()
-            if not BRepCheck_Analyzer(solid).IsValid():
-                return None, "Open CASCADE rejected a sewn mesh solid as invalid; kept as a mesh."
-            solids.append(solid)
-            shell_explorer.Next()
-        if len(solids) == 1:
-            result = solids[0]
-        else:
-            result = TopoDS_Compound()
-            compound_builder = BRep_Builder()
-            compound_builder.MakeCompound(result)
-            for solid in solids:
-                compound_builder.Add(result, solid)
-        return result, f"Converted watertight STL mesh to {len(solids)} faceted solid(s)."
-    except Exception as error:
-        return None, f"Mesh solidification failed ({error}); kept as a mesh."
-
-
-def _load_sldprt(path: Path, millimeters_per_unit: float) -> ImportedGeometry:
+def _load_sldprt(path: Path, millimeters_per_unit: float, report=_quiet) -> ImportedGeometry:
     if sys.platform != "win32":
         raise ValueError(
             "SolidWorks .sldprt is a proprietary format and cannot be read natively on Linux. "
@@ -498,7 +473,7 @@ def _load_sldprt(path: Path, millimeters_per_unit: float) -> ImportedGeometry:
             succeeded = saved[0] if isinstance(saved, tuple) else saved
             if not succeeded or not step_path.exists():
                 raise ValueError("SolidWorks opened the part but could not export it to STEP.")
-            part, brep_shape, edge_mesh = _load_open_cascade(step_path)
+            part, brep_shape, edge_mesh = _load_open_cascade(step_path, report)
             part.scale((millimeters_per_unit,) * 3, inplace=True)
             edge_mesh.scale((millimeters_per_unit,) * 3, inplace=True)
             brep_shape = scale_solid_shape(brep_shape, millimeters_per_unit)

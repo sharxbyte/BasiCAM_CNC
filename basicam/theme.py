@@ -76,10 +76,17 @@ TOKENS: dict[str, str] = {
     "focus": "#ffd400",
     "focus_bg": "#3b3500",
     "axis_outline": "#000000",  # v7 Block 8: halo under axis lines and labels
+    "triad_label": "#ffffff",  # v11 Block 1: orientation triad letters and their outline
+    "triad_label_outline": "#000000",
     # v7 Block 9: one meaning for tool colours everywhere: cutting edge / non-cutting body / shank
     "tool_cutting": "#ff9f1c",
     "tool_body": "#9aa3a6",
     "tool_shank": "#5f686c",
+    "vm_envelope": "#5f7f93",  # v11 Block 3: the virtual machine
+    "vm_bed": "#4a5459",
+    "vm_frame": "#7d8b93",
+    "vm_head": "#b8c2c7",
+    "vm_aux": "#58a6c7",
     "preflight": "#2e9e44",
     "on_preflight": "#ffffff",
 }
@@ -144,9 +151,16 @@ LIGHT_TOKENS: dict[str, str] = {
     "focus": "#c9a400",
     "focus_bg": "#fff3b0",
     "axis_outline": "#111111",
+    "triad_label": "#000000",
+    "triad_label_outline": "#ffffff",
     "tool_cutting": "#d35400",
     "tool_body": "#8c959b",
     "tool_shank": "#4f575e",
+    "vm_envelope": "#6f8ea3",  # v11 Block 3: the virtual machine
+    "vm_bed": "#b9c1c6",
+    "vm_frame": "#8b979e",
+    "vm_head": "#5d6a72",
+    "vm_aux": "#2f7fa3",
     "preflight": "#2e7d32",
     "on_preflight": "#ffffff",
 }

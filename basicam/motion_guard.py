@@ -477,7 +477,11 @@ class MotionGuard:
         return bool(self.window.safety.allows("release_soft_limits"))
 
     def work_offset(self) -> Vec:
-        return tuple(getattr(self.window, "last_wco", None) or (0.0, 0.0, 0.0))
+        known = getattr(self.window, "last_wco", None)
+        if known is None and getattr(self.window, "grbl_controller", None) is None:
+            planned = getattr(self.window, "planned_part_zero", None)  # v11 Block 2: from the import, offline only
+            known = planned() if planned is not None else None
+        return tuple(known or (0.0, 0.0, 0.0))
 
     def position(self) -> Vec:
         status = getattr(self.window, "grbl_status", None)

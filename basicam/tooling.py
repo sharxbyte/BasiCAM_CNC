@@ -402,7 +402,7 @@ def validate_tool(tool: ToolDefinition) -> list[str]:
         side = math.radians(min(max(tool.included_angle_deg, 30.0), 89.0))
         top = max(tool.diameter_mm - 2.0 * tool.cutting_length_mm / math.tan(side), 0.1)
         if tool.neck_diameter_mm < 0.5 * top:
-            problems.append("This dovetail neck is thinner than half the head's top: catalogue necks are about 90 %.")
+            problems.append("This dovetail neck is thinner than half the head's top: catalog necks are about 90 %.")
     return problems
 
 

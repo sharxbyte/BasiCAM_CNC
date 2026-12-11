@@ -51,7 +51,9 @@ HARD_MATERIALS = {"steel", "stainless", "stainless steel", "titanium", "tool ste
 
 def default_entry_params(material: str, finish_quality: str, tool_diameter_mm: float) -> dict:
     """Sensible depth/entry defaults from material and finish quality."""
-    hard = material.strip().casefold() in HARD_MATERIALS
+    from basicam.materials import is_hard
+
+    hard = material.strip().casefold() in HARD_MATERIALS or is_hard(material)
     d = max(float(tool_diameter_mm), 0.1)
     finish = finish_quality.strip().casefold()
     final = {"draft": 0.0, "standard": 0.2, "fine": 0.1}.get(finish, 0.2)

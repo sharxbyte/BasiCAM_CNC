@@ -144,6 +144,12 @@ class FeedsAndSpeedsCalculator:
             if key in mat_l:
                 sfm, base_chip = params
                 break
+        from basicam.feeds_speeds import MATERIAL_CUTTING_SPECS, cutting_spec
+        from basicam.materials import cutting_material
+
+        listed = cutting_material(material) if material not in MATERIAL_CUTTING_SPECS else None
+        if listed is not None:  # v11 Block 5: the library's own surface speed and chip load
+            sfm, base_chip = listed.surface_speed_m_min, cutting_spec(material).chip_load_mm_per_tooth
 
         op_l = (operation_kind or "Rough").lower()
         if "finish" in op_l:
@@ -165,7 +171,8 @@ class FeedsAndSpeedsCalculator:
         n_flutes = max(1, int(flutes))
         # RPM ≈ (SFM * 1000) / (pi * D_mm)
         raw_rpm = (sfm * 1000.0) / (math.pi * dia)
-        rpm = int(max(500, min(int(max_rpm), round(raw_rpm / 100.0) * 100)))
+        lowest = 500 if listed is None else 100  # tough steels with a large cutter run slower than 500 rpm
+        rpm = int(max(lowest, min(int(max_rpm), round(raw_rpm / 100.0) * 100)))
         feed = round(rpm * n_flutes * base_chip, 1)
         plunge = round(feed * 0.35, 1)
 

@@ -19,7 +19,7 @@ DEVICE_KINDS = {
     "lathe_mill": "Lathe and mill combination",
     "laser_lathe": "Laser lathe",
 }
-MOUNTS = ("3-jaw chuck", "4-jaw independent chuck", "6-jaw chuck", "Collet", "Faceplate", "Between centres", "Rollers")
+MOUNTS = ("3-jaw chuck", "4-jaw independent chuck", "6-jaw chuck", "Collet", "Faceplate", "Between centers", "Rollers")
 SPEED_CONTROL = ("automatic", "manual")
 
 
@@ -83,7 +83,7 @@ class RotaryDevice:
         out = []
         if self.clamp_min_mm > self.clamp_max_mm:
             out.append("The smallest clamping diameter is larger than the largest.")
-        if self.mount not in ("Rollers", "Between centres") and not (self.clamp_min_mm - 1e-9 <= self.clamp_diameter_mm <= self.clamp_max_mm + 1e-9):
+        if self.mount not in ("Rollers", "Between centers") and not (self.clamp_min_mm - 1e-9 <= self.clamp_diameter_mm <= self.clamp_max_mm + 1e-9):
             out.append(f"The {self.mount.lower()} grips {self.clamp_min_mm:g}-{self.clamp_max_mm:g} mm, not {self.clamp_diameter_mm:g} mm.")
         if self.throw_mm <= 0:
             out.append("The throw (largest diameter that turns clear) must be greater than zero.")
@@ -99,6 +99,7 @@ class RotaryDevice:
         values = {k: v for k, v in data.items() if k in known}
         if "centre_mm" in values:
             values["centre_mm"] = tuple(float(v) for v in values["centre_mm"])
+        values["mount"] = str(values.get("mount", MOUNTS[0])).replace("Between centres", "Between centers")  # spelling before v11
         device = cls(**values)
         if device.kind not in DEVICE_KINDS:
             device.kind = "rotary_4th"
@@ -143,7 +144,7 @@ def device_bodies(device: RotaryDevice) -> list[Body]:
                                rotates=False))
     if device.tailstock:
         tip = device.tailstock_position_mm
-        bodies.append(Body("Tailstock centre", "cylinder", tip, tip + 25.0, radius=8.0, rotates=False))
+        bodies.append(Body("Tailstock center", "cylinder", tip, tip + 25.0, radius=8.0, rotates=False))
         bodies.append(Body("Tailstock quill", "cylinder", tip + 25.0, tip + 25.0 + device.quill_length_mm, radius=20.0, rotates=False))
     if device.steady_rest:
         u = device.steady_rest_position_mm

@@ -188,7 +188,7 @@ def plan_leads(
             break
     if best is None:
         where = unsafe_at or closed[0]
-        why = ("The picked lead position is too close to a neighbouring part" if picked is not None
+        why = ("The picked lead position is too close to a neighboring part" if picked is not None
                else "No safe lead position on this contour")
         return LeadPlan(closed, ok=False, message=f"{why} (needs {min_gap:.3f} mm clearance).", location=where)
     _tag, score, p, pts_in, pts_out, s = best

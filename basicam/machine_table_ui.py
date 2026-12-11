@@ -7,6 +7,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QLabel, QSpinBox,
                                QVBoxLayout, QWidget)
 
+from basicam.localization import source_text
 from basicam.machine_table import PRESET_NAMES, SLOT_PRESETS, TableSpec
 
 
@@ -17,7 +18,7 @@ class TableEditor(QGroupBox):
         ("length_mm", "Length (X)", 1.0, 5000.0), ("width_mm", "Width (Y)", 1.0, 5000.0),
         ("thickness_mm", "Thickness", 1.0, 500.0), ("x_mm", "Front-left corner X", -5000.0, 5000.0),
         ("y_mm", "Front-left corner Y", -5000.0, 5000.0), ("top_z_mm", "Table top Z (machine)", -2000.0, 2000.0),
-        ("slot_pitch_mm", "Slot pitch (centre to centre)", 1.0, 1000.0),
+        ("slot_pitch_mm", "Slot pitch (center to center)", 1.0, 1000.0),
         ("slot_offset_mm", "First slot from the edge", 0.0, 2000.0),
         ("slot_opening_mm", "Slot opening", 1.0, 60.0), ("slot_head_width_mm", "Slot head width", 1.0, 100.0),
         ("slot_head_height_mm", "Slot head height", 0.0, 60.0), ("slot_depth_mm", "Slot total depth", 0.5, 150.0),
@@ -88,6 +89,7 @@ class TableEditor(QGroupBox):
         self.changed.emit()
 
     def _preset_changed(self, name: str) -> None:
+        name = source_text(name)
         self.note.setVisible(name == "T6")
         if name in SLOT_PRESETS:
             self._loading = True
