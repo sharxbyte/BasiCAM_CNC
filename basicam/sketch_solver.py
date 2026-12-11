@@ -577,7 +577,7 @@ class _Builder:
                     if point is not None and line is not None:
                         self._track(rid, s.midpoint, point, line, wp)
                 elif k == "fix":
-                    targets = [self._point(r)] if refs[0][1] is not None else list(self.points[refs[0][0]])
+                    targets = [self._point(refs[0])] if refs[0][1] is not None else list(self.points[refs[0][0]])
                     for index, point in enumerate(targets):
                         u, v = self.sys.params(point.params)
                         if rel.value and refs[0][1] is not None:

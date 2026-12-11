@@ -278,6 +278,17 @@ class GrblController:
             self.port.close()
 
 
+def open_controller(port: str, baudrate: int, reset_on_open: bool = True) -> GrblController:
+    """The controller on this computer's engine (the Rust expansion streams on its own thread)."""
+    from basicam import accel
+
+    if accel.HAS_RUST_SERIAL:
+        from basicam.rust_serial import RustGrblController
+
+        return RustGrblController(port, baudrate, reset_on_open)
+    return GrblController(port, baudrate, reset_on_open=reset_on_open)
+
+
 def _parse_xyz(value: str) -> tuple[float, float, float] | None:
     values = value.split(",")
     if len(values) < 3:

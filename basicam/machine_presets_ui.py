@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QScrollArea, QVBoxLayout, QWidget)
 
+from basicam.ui_tips import gate
 from basicam import machine_presets as mp
 from basicam.theme import color as theme_color
 
@@ -231,7 +232,7 @@ class MachinePresetDialog(QDialog):
         self.summary.setText(self._summary(preset, values))
         problems = mp.problems(preset, self.upgrades(), self.entered())
         self.problem.setText("\n".join(problems))
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not problems)
+        gate(self.buttons.button(QDialogButtonBox.StandardButton.Ok), not problems, "\n".join(problems))
 
     @staticmethod
     def _summary(preset, values: dict) -> str:

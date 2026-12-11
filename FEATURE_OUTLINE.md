@@ -4,7 +4,8 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 (11 pre-release fixes), roadmap v4 (12 machine-operation fixes), roadmap v5 (Setup / Machine split, background
 jobs, machine auxiliaries), roadmap v6 (tabbed machine panel, preflight tab, DRO, accessibility) and roadmap
 v7 (the owner's 1.3.0 review: setup on connect, billet and positioning, SOLIDWORKS-like sketching, tool shapes,
-connection, axis and light-mode colors), and the safety boundaries it keeps.
+connection, axis and light-mode colors), roadmaps v8 to v11, and roadmap
+v12 (1.8.0: experience modes, text tool, Rust expansion, language packs, installers), and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
@@ -28,7 +29,12 @@ connection, axis and light-mode colors), and the safety boundaries it keeps.
 
 | Area | Module | What it does |
 |---|---|---|
-| Safety switches | `safety.py`, `first_run.py` | Gate registry, Settings > Advanced, first-run wizard, Beginner mode |
+| Safety switches | `safety.py`, `first_run.py`, `experience.py` | Gate registry, Settings > Advanced, first-run wizard; Beginner, Standard and Advanced mode and what each one shows |
+| Guidance | `guidance_ui.py`, `ui_tips.py` | Step-by-step panel, empty-workspace hint, a tool tip on every control, the reason a control is off |
+| Text | `text_tool.py`, `text_geometry.py`, `stroke_font.py`, `font_index.py` | Text as an editable sketch entity with open counters; built-in single-line font; fonts listed in the background |
+| Rust expansion | `accel.py`, `rust_serial.py`, `rust/basicam_rs` | Optional native engine with the same results; see `docs/rust_accelerator.md` |
+| Shipped data | `data/` | Machine presets, materials and post-processors as JSON, checked when loaded |
+| Installers | `packaging/`, `self_test.py` | Windows setup, Linux `.run`, source zip; `--self-test` checks an installed build without a window; see `docs/installing.md` |
 | Terminal | `terminal.py` | Shared log (rotating file), command validation, paste and history rules |
 | Operation stack | `operation_stack.py` | Drag-to-reorder widgets and renumbering |
 | Colors | `theme.py`, `ui_tips.py` | Color tokens (red only for errors and keep-out geometry), color-blind palette, overrides; tool-tip table |
@@ -42,7 +48,7 @@ connection, axis and light-mode colors), and the safety boundaries it keeps.
 | Sketch tools | `sketch_tools.py` | Trim, extend, offset, mirror, fillet, chamfer, convert entities, move / copy, fully define |
 | Contours | `contours.py` | Regions with islands, open chains, drill points, Check Sketch, pocket rings, compensated profiles |
 | Toolpath sketches | `toolpath_sketch.py`, `surfacing.py` | Assign tool on a surface: envelope outside the surface (flat, ball, bull, V-bit), rounding away from the material, shortest-rapid ordering, rough + finish |
-| Machines | `machine_profiles.py`, `machine_types.py` | Inventory (unsaved-edit tracking, port and baud), processes, axis layouts, controllers, limits, keep-outs, preflight window, bed fit |
+| Machines | `machine_model.py`, `machine_profiles.py`, `machine_types.py` | Inventory (unsaved-edit tracking, port and baud), processes, axis layouts, controllers, limits, keep-outs, preflight window, bed fit |
 | Windows | `window_fit.py` | Fit every window to its screen, scrolling long forms, remembered sizes, maximized main window |
 | Machine-type UI | `ui_visibility.py` | Which commands, panels and operation types show for the loaded machine |
 | Connection | `grbl_handshake.py`, `ports_dialog.py`, `limit_test.py` | Boot-banner handshake with retries and diagnostics, firmware detection (GRBL / grblHAL / FluidNC), Auto baud, Test connection, ports window, limit diagnostics and the guided limit-switch test |
@@ -75,11 +81,11 @@ connection, axis and light-mode colors), and the safety boundaries it keeps.
 | Background import | `import_worker.py`, `mesh_solid.py` | Large CAD files load in a second process with a percentage and Cancel; meshes become solids within 0.0001 in (finer in Settings > Advanced) |
 | Virtual machine | `virtual_machine.py`, `virtual_machine_ui.py` | Simple bodies of the loaded machine that follow the simulation or the ghost tool; collisions turn red |
 | Machine presets | `machine_presets.py`, `machine_preset_data.py`, `machine_presets_ui.py` | Brand, model, version and upgrade packages, control boards, G-code header, footer and format per machine |
-| Languages | `localization.py`, `locales/` | American English built in, UK English shipped, `.json` / `.qm` packs; see `docs/localization.md` |
+| Languages | `localization.py`, `locales/` | American English built in; UK English and six partial packs (de, es, fr, it, pt-BR, ja) shipped; `.json` / `.qm` packs; see `docs/localization.md` |
 
 ## Known limits
 
-- Simultaneous 5-axis contouring is not supported (3+2 positional only). Sinker EDM, text-to-curves and image engraving are not in this version.
+- Simultaneous 5-axis contouring is not supported (3+2 positional only). Sinker EDM, and image engraving are not in this version.
 - Streaming runs over the GRBL protocol (GRBL, grblHAL, FluidNC); other controllers get G-code files to run on their own software.
 - Flute helix geometry is not modeled; tool envelopes come from the tool inventory. Holder nut sizes are nominal catalog values.
 - Feature patterns hold their spacing in the pattern (editing it remakes the copies), not as sketch dimensions; circles in a pattern keep the source size by an equal-radius relation.

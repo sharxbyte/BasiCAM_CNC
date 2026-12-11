@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 APP_NAME = "BasiCAM CNC"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 LICENSE_NAME = "GNU General Public License v3.0 or later (GPL-3.0-or-later)"
 REPO_URL = "https://github.com/sharxbyte/BasiCAM_CNC"
 
@@ -27,6 +27,21 @@ def read_document(name: str) -> str:
         return path.read_text(encoding="utf-8-sig")
     except OSError:
         return f"{name} was not found next to the program. See {REPO_URL}."
+
+
+def about_text() -> str:
+    """Help > About: which edition and versions are running."""
+    import platform
+
+    from basicam import accel
+
+    return f"{APP_NAME} {APP_VERSION}\n{accel.status_line()}\nPython {platform.python_version()}, {platform.system()} {platform.machine()}"
+
+
+def show_about_dialog(parent=None) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    QMessageBox.about(parent, f"About {APP_NAME}", f"{about_text()}\n\n{SUMMARY}\n\n{REPO_URL}")
 
 
 def show_terms_dialog(parent=None):

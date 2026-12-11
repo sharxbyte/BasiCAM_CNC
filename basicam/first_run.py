@@ -1,7 +1,7 @@
 """v10 Block 11: first-run setup wizard (replaces the "Are you a new user?" question).
 
 1. Light or dark mode, applied as soon as it is picked.
-2. Safety rules on or off (on = what "new user: yes" used to set: every warning and confirmation, no overrides).
+2. Beginner, Standard or Advanced (v12 Block 3).
 3. "Set up your primary machine?": opens Machine setup (or the machine inventory when there is no machine yet);
    it can be skipped and done later.
 Shown once; Help > Run first-time setup again shows it again. Old installs that answered the new-user question
@@ -12,10 +12,10 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QStackedWidget,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from basicam import experience
 from basicam.safety import FIRST_RUN_DONT_ASK_KEY, SafetyGates, _as_bool
 
 WIZARD_DONE_KEY = "first_run/wizard_done"
@@ -40,9 +41,10 @@ def should_show_first_run_wizard(settings) -> bool:
     return not _as_bool(settings.value(WIZARD_DONE_KEY, False))
 
 
-def apply_first_run_answers(settings, theme: str, safety_rules: bool) -> None:
+def apply_first_run_answers(settings, theme: str, mode: str) -> None:
+    """``mode``: an experience mode; the wizard has shown the Advanced warning."""
     settings.setValue(THEME_KEY, "light" if str(theme).casefold() == "light" else "dark")
-    SafetyGates(settings).set_beginner_mode(bool(safety_rules))
+    SafetyGates(settings).set_mode(mode, acknowledged=True)
     settings.setValue(WIZARD_DONE_KEY, True)
     settings.setValue(FIRST_RUN_DONT_ASK_KEY, True)  # the old question is never asked again
 
@@ -85,16 +87,25 @@ class FirstRunWizard(QDialog):
         col.addStretch(1)
         self.pages.addWidget(page)
 
-        # 2. safety rules
+        # 2. experience mode
         page = QWidget()
         col = QVBoxLayout(page)
-        self.safety_box = QCheckBox("Turn on the safety rules (recommended)")
-        self.safety_box.setChecked(True)
-        col.addWidget(self.safety_box)
-        info = QLabel(
-            "On: every warning and confirmation is shown, all safety overrides stay off and advanced features are "
-            "hidden. Machine control stays available. Change it later in Options > Preferences (Beginner mode)."
-        )
+        col.addWidget(QLabel("How much experience do you have?"))
+        group = QButtonGroup(page)
+        self.mode_radios: dict[str, QRadioButton] = {}
+        current_mode = SafetyGates(settings).mode
+        for mode in experience.MODES:
+            radio = QRadioButton(experience.LABELS[mode])
+            radio.setToolTip(experience.ABOUT[mode])
+            radio.setChecked(mode == current_mode)
+            group.addButton(radio)
+            col.addWidget(radio)
+            about = QLabel(experience.ABOUT[mode])
+            about.setObjectName("mutedText")
+            about.setWordWrap(True)
+            col.addWidget(about)
+            self.mode_radios[mode] = radio
+        info = QLabel("Machine control is available in every mode. Change the mode later in Options > Preferences.")
         info.setWordWrap(True)
         col.addWidget(info)
         col.addStretch(1)
@@ -149,13 +160,30 @@ class FirstRunWizard(QDialog):
         self.next_button.setText("Finish" if index == self.pages.count() - 1 else "Next")
 
     def _next(self) -> None:
+        if self.pages.currentIndex() == 1 and not self._mode_confirmed():
+            return
         if self.pages.currentIndex() < self.pages.count() - 1:
             self.go(self.pages.currentIndex() + 1)
             return
         self.finish()
 
+    @property
+    def mode(self) -> str:
+        return next(m for m, radio in self.mode_radios.items() if radio.isChecked())
+
+    def _mode_confirmed(self) -> bool:
+        """Advanced has one warning; declining it goes back to Standard and stays on the page."""
+        if self.mode != experience.ADVANCED or SafetyGates(self.settings).advanced_mode:
+            return True
+        buttons = QMessageBox.StandardButton
+        if QMessageBox.warning(self, "Advanced mode", experience.ADVANCED_WARNING, buttons.Yes | buttons.Cancel,
+                               buttons.Cancel) == buttons.Yes:
+            return True
+        self.mode_radios[experience.STANDARD].setChecked(True)
+        return False
+
     def finish(self) -> None:
         self.setup_machine = self.machine_yes.isChecked()
         apply_first_run_answers(self.settings, "light" if self.light_radio.isChecked() else "dark",
-                                self.safety_box.isChecked())
+                                self.mode)
         self.accept()

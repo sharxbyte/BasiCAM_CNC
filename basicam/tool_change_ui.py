@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from basicam.ui_tips import gate
 from basicam.tool_change_gate import (
     DEFAULT_SHIM_MM,
     RECHECK_TOLERANCE_MM,
@@ -102,7 +103,7 @@ class ToolChangeDialog(QDialog):
         buttons.addStretch(1)
         self.continue_button = QPushButton("Continue")
         self.continue_button.setToolTip("Continue the program with the new tool (only after its Z offset is set).")
-        self.continue_button.setEnabled(False)
+        gate(self.continue_button, False, "Set the new tool's Z offset first.")
         self.continue_button.clicked.connect(lambda *_: window.resume_after_tool_change())
         buttons.addWidget(self.continue_button)
         layout.addLayout(buttons)
@@ -116,7 +117,7 @@ class ToolChangeDialog(QDialog):
             work = getattr(window, "tracked_work_pos", [0.0, 0.0, 0.0])
             self.dro_label.setText(f"Z {float(work[2]):+.3f}  (M {float(status.machine_position[2]):+.3f})")
         state = getattr(window, "_tool_change_state", {}) or {}
-        self.continue_button.setEnabled(bool(state.get("z_set")))
+        gate(self.continue_button, bool(state.get("z_set")), "Set the new tool's Z offset first.")
         if state.get("message"):
             self.status_label.setText(state["message"])
 

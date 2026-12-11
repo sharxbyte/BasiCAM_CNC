@@ -1,0 +1,277 @@
+File|Datei|Archivo|Fichier|File|Arquivo|ファイル
+Edit|Bearbeiten|Editar|Édition|Modifica|Editar|編集
+Sketch|Skizze|Croquis|Esquisse|Schizzo|Esboço|スケッチ
+View|Ansicht|Ver|Affichage|Vista|Exibir|表示
+Tools|Werkzeuge|Herramientas|Outils|Strumenti|Ferramentas|ツール
+Turning|Drehen|Torneado|Tournage|Tornitura|Torneamento|旋削
+Options|Optionen|Opciones|Options|Opzioni|Opções|オプション
+Machine|Maschine|Máquina|Machine|Macchina|Máquina|機械
+Window|Fenster|Ventana|Fenêtre|Finestra|Janela|ウィンドウ
+Accessibility|Barrierefreiheit|Accesibilidad|Accessibilité|Accessibilità|Acessibilidade|アクセシビリティ
+Help|Hilfe|Ayuda|Aide|Aiuto|Ajuda|ヘルプ
+Save Project (.bcam)|Projekt speichern (.bcam)|Guardar proyecto (.bcam)|Enregistrer le projet (.bcam)|Salva progetto (.bcam)|Salvar projeto (.bcam)|プロジェクトを保存 (.bcam)
+Save Project As (.bcam)…|Projekt speichern unter (.bcam)…|Guardar proyecto como (.bcam)…|Enregistrer le projet sous (.bcam)…|Salva progetto con nome (.bcam)…|Salvar projeto como (.bcam)…|名前を付けて保存 (.bcam)…
+Open Project (.bcam)…|Projekt öffnen (.bcam)…|Abrir proyecto (.bcam)…|Ouvrir un projet (.bcam)…|Apri progetto (.bcam)…|Abrir projeto (.bcam)…|プロジェクトを開く (.bcam)…
+Undo|Rückgängig|Deshacer|Annuler la dernière action|Annulla operazione|Desfazer|元に戻す
+Redo|Wiederholen|Rehacer|Rétablir|Ripeti|Refazer|やり直し
+CAM Workflows|CAM-Abläufe|Flujos CAM|Processus FAO|Flussi CAM|Fluxos CAM|CAM ワークフロー
+Machine && Console|Maschine && Konsole|Máquina && consola|Machine && console|Macchina && console|Máquina && console|機械とコンソール
+Terminal|Terminal|Terminal|Terminal|Terminale|Terminal|ターミナル
+Standard view|Standardansicht|Vista estándar|Vue standard|Vista standard|Vista padrão|標準表示
+Language / Localization|Sprache|Idioma|Langue|Lingua|Idioma|言語
+Install language pack...|Sprachpaket installieren...|Instalar paquete de idioma...|Installer un pack de langue...|Installa pacchetto lingua...|Instalar pacote de idioma...|言語パックをインストール...
+Color vision|Farbsehen|Visión del color|Vision des couleurs|Visione dei colori|Visão de cores|色覚
+Open part...|Teil öffnen...|Abrir pieza...|Ouvrir une pièce...|Apri pezzo...|Abrir peça...|部品を開く...
+Import part...|Teil importieren...|Importar pieza...|Importer une pièce...|Importa pezzo...|Importar peça...|部品を読み込む...
+Export part...|Teil exportieren...|Exportar pieza...|Exporter la pièce...|Esporta pezzo...|Exportar peça...|部品を書き出す...
+Import stock...|Rohteil importieren...|Importar material en bruto...|Importer un brut...|Importa grezzo...|Importar material bruto...|素材を読み込む...
+G-code checklist...|G-Code-Checkliste...|Lista de comprobación de G-code...|Liste de contrôle G-code...|Lista di controllo G-code...|Lista de verificação do G-code...|G コード チェックリスト...
+Generate G-code...|G-Code erzeugen...|Generar G-code...|Générer le G-code...|Genera G-code...|Gerar G-code...|G コードを生成...
+G-code checklist…|G-Code-Checkliste…|Lista de comprobación de G-code…|Liste de contrôle G-code…|Lista di controllo G-code…|Lista de verificação do G-code…|G コード チェックリスト…
+Generate G-code…|G-Code erzeugen…|Generar G-code…|Générer le G-code…|Genera G-code…|Gerar G-code…|G コードを生成…
+Export sketches as DXF...|Skizzen als DXF exportieren...|Exportar croquis como DXF...|Exporter les esquisses en DXF...|Esporta schizzi come DXF...|Exportar esboços como DXF...|スケッチを DXF で書き出す...
+Exit|Beenden|Salir|Quitter|Esci|Sair|終了
+Cut|Ausschneiden|Cortar|Couper|Taglia|Recortar|切り取り
+Copy|Kopieren|Copiar|Copier|Copia|Copiar|コピー
+Paste|Einfügen|Pegar|Coller|Incolla|Colar|貼り付け
+Delete|Löschen|Eliminar|Supprimer|Elimina|Excluir|削除
+Delete all|Alle löschen|Eliminar todo|Tout supprimer|Elimina tutto|Excluir tudo|すべて削除
+New sketch / finish sketch|Neue Skizze / Skizze beenden|Nuevo croquis / terminar croquis|Nouvelle esquisse / terminer|Nuovo schizzo / termina schizzo|Novo esboço / concluir esboço|新規スケッチ / 終了
+New sketch|Neue Skizze|Nuevo croquis|Nouvelle esquisse|Nuovo schizzo|Novo esboço|新規スケッチ
+Clear sketch|Skizze leeren|Vaciar croquis|Vider l'esquisse|Svuota schizzo|Limpar esboço|スケッチを消去
+Use selected face|Gewählte Fläche verwenden|Usar la cara seleccionada|Utiliser la face sélectionnée|Usa la faccia selezionata|Usar a face selecionada|選択した面を使用
+Add text...|Text hinzufügen...|Añadir texto...|Ajouter un texte...|Aggiungi testo...|Adicionar texto...|文字を追加...
+Text...|Text...|Texto...|Texte...|Testo...|Texto...|文字...
+Text|Text|Texto|Texte|Testo|Texto|文字
+Smart Dimension|Intelligente Bemaßung|Cota inteligente|Cotation intelligente|Quota intelligente|Cota inteligente|スマート寸法
+Trim|Stutzen|Recortar entidades|Ajuster|Accorcia|Aparar|トリム
+Extend|Verlängern|Alargar|Prolonger|Estendi|Estender|延長
+Offset entities...|Versetzen...|Equidistanciar entidades...|Décaler les entités...|Offset entità...|Deslocar entidades...|オフセット...
+Offset...|Versetzen...|Equidistancia...|Décaler...|Offset...|Deslocar...|オフセット...
+Mirror|Spiegeln|Simetría|Symétrie|Specchia|Espelhar|ミラー
+Fully define sketch|Skizze voll bestimmen|Definir completamente el croquis|Contraindre totalement l'esquisse|Definisci completamente lo schizzo|Definir totalmente o esboço|スケッチを完全定義
+Line|Linie|Línea|Ligne|Linea|Linha|直線
+Circle|Kreis|Círculo|Cercle|Cerchio|Círculo|円
+Circle (center point)|Kreis (Mittelpunkt)|Círculo (punto central)|Cercle (centre)|Cerchio (centro)|Círculo (ponto central)|円 (中心点)
+Rectangle|Rechteck|Rectángulo|Rectangle|Rettangolo|Retângulo|長方形
+Rectangle (corner)|Rechteck (Ecke)|Rectángulo (esquina)|Rectangle (coin)|Rettangolo (angolo)|Retângulo (canto)|長方形 (角)
+Point|Punkt|Punto|Point|Punto|Ponto|点
+Arc (3 point)|Bogen (3 Punkte)|Arco (3 puntos)|Arc (3 points)|Arco (3 punti)|Arco (3 pontos)|円弧 (3 点)
+Curve|Kurve|Curva|Courbe|Curva|Curva|曲線
+Spline|Spline|Spline|Spline|Spline|Spline|スプライン
+Slot|Langloch|Ranura|Rainure|Asola|Rasgo|長穴
+Polygon|Polygon|Polígono|Polygone|Poligono|Polígono|多角形
+Centerline|Mittellinie|Línea constructiva|Ligne de construction|Linea di mezzeria|Linha de centro|中心線
+Fillet...|Verrundung...|Redondeo...|Congé...|Raccordo...|Filete...|フィレット...
+Chamfer...|Fase...|Chaflán...|Chanfrein...|Smusso...|Chanfro...|面取り...
+Convert Entities|Kanten übernehmen|Convertir entidades|Convertir les entités|Converti entità|Converter entidades|エンティティ変換
+Move/Copy...|Verschieben/Kopieren...|Mover/copiar...|Déplacer/copier...|Sposta/copia...|Mover/copiar...|移動/コピー...
+Fully Define|Voll bestimmen|Definir completamente|Contraindre totalement|Definisci completamente|Definir totalmente|完全定義
+Construction|Konstruktion|Construcción|Construction|Costruzione|Construção|作図線
+Grid|Raster|Cuadrícula|Grille|Griglia|Grade|グリッド
+Endpoint|Endpunkt|Punto final|Extrémité|Estremità|Ponto final|端点
+Midpoint|Mittelpunkt der Strecke|Punto medio|Milieu|Punto medio|Ponto médio|中点
+Center|Mitte|Centro|Centre|Centro|Centro|中心
+Intersection|Schnittpunkt|Intersección|Intersection|Intersezione|Interseção|交点
+On surface|Auf der Fläche|En la superficie|Sur la surface|Sulla superficie|Na superfície|面上
+Show sketches|Skizzen anzeigen|Mostrar croquis|Afficher les esquisses|Mostra schizzi|Mostrar esboços|スケッチを表示
+Draw|Zeichnen|Dibujar|Dessiner|Disegna|Desenhar|作図
+Modify|Ändern|Modificar|Modifier|Modifica elementi|Modificar|修正
+Relations|Beziehungen|Relaciones|Relations|Relazioni|Relações|拘束
+Fit model|Modell einpassen|Ajustar modelo|Cadrer le modèle|Adatta modello|Ajustar modelo|モデル全体を表示
+Fit|Einpassen|Ajustar|Cadrer|Adatta|Ajustar|全体表示
+Front|Vorne|Frente|Avant|Davanti|Frente|正面
+Back|Hinten|Atrás|Arrière|Dietro|Traseira|背面
+Left|Links|Izquierda|Gauche|Sinistra|Esquerda|左
+Right|Rechts|Derecha|Droite|Destra|Direita|右
+Top|Oben|Arriba|Dessus|Sopra|Superior|上
+Bottom|Unten|Abajo|Dessous|Sotto|Inferior|下
+Isometric|Isometrisch|Isométrica|Isométrique|Isometrica|Isométrica|等角投影
+Normal to selected|Senkrecht zur Auswahl|Normal a la selección|Normal à la sélection|Normale alla selezione|Normal à seleção|選択面に垂直
+Visible grid|Sichtbares Raster|Cuadrícula visible|Grille visible|Griglia visibile|Grade visível|グリッドを表示
+Sketch relations|Skizzenbeziehungen|Relaciones de croquis|Relations d'esquisse|Relazioni di schizzo|Relações do esboço|スケッチ拘束
+Virtual machine|Virtuelle Maschine|Máquina virtual|Machine virtuelle|Macchina virtuale|Máquina virtual|仮想機械
+Tool inventory...|Werkzeugbestand...|Inventario de herramientas...|Inventaire des outils...|Inventario utensili...|Inventário de ferramentas...|工具一覧...
+Tool inventory|Werkzeugbestand|Inventario de herramientas|Inventaire des outils|Inventario utensili|Inventário de ferramentas|工具一覧
+Nest parts on the stock...|Teile auf dem Rohteil verschachteln...|Anidar piezas en el material...|Imbriquer les pièces sur le brut...|Disponi i pezzi sul grezzo...|Agrupar peças no material bruto...|素材に部品をネスティング...
+Advanced G-code...|Erweiterter G-Code...|G-code avanzado...|G-code avancé...|G-code avanzato...|G-code avançado...|高度な G コード...
+Key bindings...|Tastenkürzel...|Atajos de teclado...|Raccourcis clavier...|Scorciatoie da tastiera...|Atalhos de teclado...|キー割り当て...
+Preferences...|Einstellungen...|Preferencias...|Préférences...|Preferenze...|Preferências...|環境設定...
+Job information...|Auftragsdaten...|Información del trabajo...|Informations du travail...|Informazioni sul lavoro...|Informações do trabalho...|ジョブ情報...
+Toggle tool tips|Tooltips ein/aus|Activar o desactivar ayudas|Activer/désactiver les info-bulles|Attiva/disattiva suggerimenti|Ativar/desativar dicas|ツールヒントの切り替え
+Machine inventory...|Maschinenbestand...|Inventario de máquinas...|Inventaire des machines...|Inventario macchine...|Inventário de máquinas...|機械一覧...
+Machine setup...|Maschine einrichten...|Configurar máquina...|Configurer la machine...|Configurazione macchina...|Configurar máquina...|機械の設定...
+Load last machine|Letzte Maschine laden|Cargar la última máquina|Charger la dernière machine|Carica l'ultima macchina|Carregar a última máquina|前回の機械を読み込む
+Connect|Verbinden|Conectar|Connecter|Connetti|Conectar|接続
+Disconnect|Trennen|Desconectar|Déconnecter|Disconnetti|Desconectar|切断
+Reconnect|Neu verbinden|Reconectar|Reconnecter|Riconnetti|Reconectar|再接続
+Ports...|Anschlüsse...|Puertos...|Ports...|Porte...|Portas...|ポート...
+Test connection|Verbindung testen|Probar conexión|Tester la connexion|Prova connessione|Testar conexão|接続テスト
+Reset connection|Verbindung zurücksetzen|Restablecer conexión|Réinitialiser la connexion|Reimposta connessione|Redefinir conexão|接続をリセット
+Home machine|Referenzfahrt|Ir a home|Prise d'origine machine|Azzeramento macchina|Referenciar máquina|原点復帰
+Home|Referenzfahrt|Home|Origine|Home|Home|原点復帰
+Feed hold|Vorschub-Halt|Retención de avance|Arrêt d'avance|Blocco avanzamento|Retenção de avanço|送り停止
+Resume|Fortsetzen|Reanudar|Reprendre|Riprendi|Retomar|再開
+Unlock|Entsperren|Desbloquear|Déverrouiller|Sblocca|Desbloquear|ロック解除
+Reset|Zurücksetzen|Restablecer|Réinitialiser|Reimposta|Redefinir|リセット
+Soft limits...|Softwaregrenzen...|Límites por software...|Limites logicielles...|Limiti software...|Limites por software...|ソフトリミット...
+Position part...|Teil positionieren...|Posicionar pieza...|Positionner la pièce...|Posiziona pezzo...|Posicionar peça...|部品を配置...
+Setup mode|Einrichtmodus|Modo de preparación|Mode préparation|Modalità preparazione|Modo de preparação|段取りモード
+Machine mode|Maschinenmodus|Modo máquina|Mode machine|Modalità macchina|Modo máquina|機械モード
+Normal|Normal|Normal|Normal|Normale|Normal|通常
+Brightness and contrast...|Helligkeit und Kontrast...|Brillo y contraste...|Luminosité et contraste...|Luminosità e contrasto...|Brilho e contraste...|明るさとコントラスト...
+Large text|Große Schrift|Texto grande|Grands caractères|Testo grande|Texto grande|大きな文字
+Terms of Use and License...|Nutzungsbedingungen und Lizenz...|Condiciones de uso y licencia...|Conditions d'utilisation et licence...|Condizioni d'uso e licenza...|Termos de uso e licença...|利用規約とライセンス...
+GitHub Repository|GitHub-Projektseite|Repositorio de GitHub|Dépôt GitHub|Repository GitHub|Repositório no GitHub|GitHub リポジトリ
+Run first-time setup again...|Ersteinrichtung erneut starten...|Repetir la configuración inicial...|Relancer la première configuration...|Ripeti la configurazione iniziale...|Repetir a configuração inicial...|初回設定をやり直す...
+Donate...|Spenden...|Donar...|Faire un don...|Dona...|Doar...|寄付...
+About BasiCAM CNC...|Über BasiCAM CNC...|Acerca de BasiCAM CNC...|À propos de BasiCAM CNC...|Informazioni su BasiCAM CNC...|Sobre o BasiCAM CNC...|BasiCAM CNC について...
+Position|Position|Posición|Position|Posizione|Posição|位置
+Operations|Bearbeitungen|Operaciones|Opérations|Lavorazioni|Operações|加工
+Tools && Speeds|Werkzeuge && Drehzahlen|Herramientas && velocidades|Outils && vitesses|Utensili && velocità|Ferramentas && velocidades|工具と速度
+Notes|Notizen|Notas|Notes|Note|Notas|メモ
+Preview && G-code|Vorschau && G-Code|Vista previa && G-code|Aperçu && G-code|Anteprima && G-code|Prévia && G-code|プレビューと G コード
+Setup && Export|Einrichtung && Export|Preparación && exportación|Préparation && export|Preparazione && esportazione|Preparação && exportação|段取りと書き出し
+This job|Dieser Auftrag|Este trabajo|Ce travail|Questo lavoro|Este trabalho|このジョブ
+Jog|Tippen|Jog|Jog|Jog|Jog|ジョグ
+Run|Ausführen|Ejecutar|Exécuter|Esegui|Executar|実行
+Manual cut|Manueller Schnitt|Corte manual|Coupe manuelle|Taglio manuale|Corte manual|手動切削
+Console|Konsole|Consola|Console|Console|Console|コンソール
+Tool table|Werkzeugtabelle|Tabla de herramientas|Table d'outils|Tabella utensili|Tabela de ferramentas|工具テーブル
+Translate|Verschieben|Trasladar|Déplacer|Trasla|Transladar|移動
+Rotate|Rotieren|Girar|Pivoter|Ruota|Girar|回転
+Tool and material|Werkzeug und Werkstoff|Herramienta y material|Outil et matériau|Utensile e materiale|Ferramenta e material|工具と材料
+Feed and speed|Vorschub und Drehzahl|Avance y velocidad|Avance et vitesse|Avanzamento e velocità|Avanço e velocidade|送りと速度
+Depth and entry|Tiefe und Eintauchen|Profundidad y entrada|Profondeur et entrée|Profondità e ingresso|Profundidade e entrada|深さと進入
+Spindle|Spindel|Husillo|Broche|Mandrino|Fuso|主軸
+Program|Programm|Programa|Programme|Programma|Programa|プログラム
+Keyboard|Tastatur|Teclado|Clavier|Tastiera|Teclado|キーボード
+Part zero|Werkstücknullpunkt|Cero pieza|Origine pièce|Zero pezzo|Zero peça|ワーク原点
+Duplicate|Duplizieren|Duplicar|Dupliquer|Duplica|Duplicar|複製
+Remove|Entfernen|Quitar|Retirer|Rimuovi|Remover|取り除く
+Add|Hinzufügen|Añadir|Ajouter|Aggiungi|Adicionar|追加
+Apply|Anwenden|Aplicar|Appliquer|Applica|Aplicar|適用
+Close|Schließen|Cerrar|Fermer|Chiudi|Fechar|閉じる
+Cancel|Abbrechen|Cancelar|Annuler|Annulla|Cancelar|キャンセル
+Save|Speichern|Guardar|Enregistrer|Salva|Salvar|保存
+Save note|Notiz speichern|Guardar nota|Enregistrer la note|Salva nota|Salvar nota|メモを保存
+Next|Weiter|Siguiente|Suivant|Avanti|Avançar|次へ
+Browse...|Durchsuchen...|Examinar...|Parcourir...|Sfoglia...|Procurar...|参照...
+Refresh|Aktualisieren|Actualizar|Actualiser|Aggiorna|Atualizar|更新
+Pick points|Punkte wählen|Elegir puntos|Choisir des points|Scegli punti|Escolher pontos|点を指定
+Align|Ausrichten|Alinear|Aligner|Allinea|Alinhar|整列
+Flip|Umdrehen|Voltear|Retourner|Capovolgi|Inverter|反転
+Preview alignment|Ausrichtung anzeigen|Vista previa de la alineación|Aperçu de l'alignement|Anteprima allineamento|Prévia do alinhamento|整列をプレビュー
+Assign tool...|Werkzeug zuweisen...|Asignar herramienta...|Affecter un outil...|Assegna utensile...|Atribuir ferramenta...|工具を割り当て...
+Add operation to stack|Bearbeitung hinzufügen|Añadir operación|Ajouter l'opération|Aggiungi lavorazione|Adicionar operação|加工を追加
+Assign to selection|Der Auswahl zuweisen|Asignar a la selección|Affecter à la sélection|Assegna alla selezione|Atribuir à seleção|選択に割り当て
++ New setup|+ Neue Aufspannung|+ Nueva preparación|+ Nouvelle mise en position|+ Nuovo piazzamento|+ Nova fixação|+ 新しい段取り
+Show / refresh 3D toolpath preview|3D-Werkzeugweg anzeigen / aktualisieren|Mostrar / actualizar trayectoria 3D|Afficher / actualiser le parcours 3D|Mostra / aggiorna percorso 3D|Mostrar / atualizar percurso 3D|3D 工具経路を表示 / 更新
+Clear 3D toolpath preview|3D-Werkzeugweg ausblenden|Borrar trayectoria 3D|Effacer le parcours 3D|Nascondi percorso 3D|Limpar percurso 3D|3D 工具経路を消去
+Play / pause simulation|Simulation starten / anhalten|Reproducir / pausar simulación|Lancer / suspendre la simulation|Avvia / sospendi simulazione|Iniciar / pausar simulação|シミュレーションの再生 / 一時停止
+Show toolpath|Werkzeugweg zeigen|Mostrar trayectoria|Afficher le parcours|Mostra percorso|Mostrar percurso|工具経路を表示
+Open in advanced editor|Im erweiterten Editor öffnen|Abrir en el editor avanzado|Ouvrir dans l'éditeur avancé|Apri nell'editor avanzato|Abrir no editor avançado|高度なエディターで開く
+Axes|Achsen|Ejes|Axes|Assi|Eixos|座標軸
+Measure|Messen|Medir|Mesurer|Misura|Medir|測定
+Lighting…|Beleuchtung…|Iluminación…|Éclairage…|Illuminazione…|Iluminação…|照明…
+Select through|Durchwählen|Seleccionar a través|Sélection traversante|Seleziona attraverso|Selecionar através|透過選択
+＋  Import part|＋  Teil importieren|＋  Importar pieza|＋  Importer une pièce|＋  Importa pezzo|＋  Importar peça|＋  部品を読み込む
+Create box|Quader erstellen|Crear caja|Créer un bloc|Crea blocco|Criar bloco|直方体を作成
+Stock...|Rohteil...|Material en bruto...|Brut...|Grezzo...|Material bruto...|素材...
+Import billet|Rohling importieren|Importar tocho|Importer un bloc brut|Importa massello|Importar tarugo|ビレットを読み込む
+Import|Importieren|Importar|Importer|Importa|Importar|読み込む
+STEP BY STEP|SCHRITT FÜR SCHRITT|PASO A PASO|PAS À PAS|PASSO PASSO|PASSO A PASSO|ステップごとの案内
+1. Get a shape|1. Form wählen|1. Elegir una forma|1. Choisir une forme|1. Scegli una forma|1. Escolher uma forma|1. 形状を用意
+2. Tool and depth|2. Werkzeug und Tiefe|2. Herramienta y profundidad|2. Outil et profondeur|2. Utensile e profondità|2. Ferramenta e profundidade|2. 工具と深さ
+3. Preview|3. Vorschau|3. Vista previa|3. Aperçu|3. Anteprima|3. Prévia|3. プレビュー
+4. Connect and run|4. Verbinden und starten|4. Conectar y ejecutar|4. Connecter et lancer|4. Connetti e avvia|4. Conectar e executar|4. 接続して実行
+Tool and depth|Werkzeug und Tiefe|Herramienta y profundidad|Outil et profondeur|Utensile e profondità|Ferramenta e profundidade|工具と深さ
+Go to the machine|Zur Maschine|Ir a la máquina|Aller à la machine|Vai alla macchina|Ir para a máquina|機械へ移動
+Import a part (Ctrl+O), start a Sketch, or add Text to begin|Zum Beginnen ein Teil importieren (Strg+O), eine Skizze starten oder Text hinzufügen|Para empezar, importe una pieza (Ctrl+O), inicie un croquis o añada texto|Pour commencer, importez une pièce (Ctrl+O), créez une esquisse ou ajoutez un texte|Per iniziare, importa un pezzo (Ctrl+O), crea uno schizzo o aggiungi un testo|Para começar, importe uma peça (Ctrl+O), inicie um esboço ou adicione texto|部品を読み込む (Ctrl+O)、スケッチを始める、または文字を追加して開始
+Load|Laden|Cargar|Charger|Carica|Carregar|読み込み
+Send|Senden|Enviar|Envoyer|Invia|Enviar|送信
+Set speed|Drehzahl setzen|Ajustar velocidad|Régler la vitesse|Imposta velocità|Definir velocidade|速度を設定
+Run program|Programm starten|Ejecutar programa|Lancer le programme|Avvia programma|Executar programa|プログラムを実行
+Stop|Stopp|Detener|Arrêter|Ferma|Parar|停止
+Next block|Nächster Satz|Bloque siguiente|Bloc suivant|Blocco successivo|Próximo bloco|次のブロック
+Zero X|X nullen|Cero X|Zéro X|Azzera X|Zerar X|X をゼロ
+Zero Y|Y nullen|Cero Y|Zéro Y|Azzera Y|Zerar Y|Y をゼロ
+Zero Z|Z nullen|Cero Z|Zéro Z|Azzera Z|Zerar Z|Z をゼロ
+Zero all|Alle nullen|Cero en todo|Tout à zéro|Azzera tutto|Zerar tudo|すべてゼロ
+Raise Z|Z anheben|Subir Z|Monter Z|Alza Z|Subir Z|Z を上げる
+Edge finder...|Kantentaster...|Buscador de bordes...|Pinule de centrage...|Cercabordi...|Localizador de arestas...|エッジファインダー...
+Length|Länge|Longitud|Longueur|Lunghezza|Comprimento|長さ
+Width|Breite|Anchura|Largeur|Larghezza|Largura|幅
+Height|Höhe|Altura|Hauteur|Altezza|Altura|高さ
+Depth|Tiefe|Profundidad|Profondeur|Profondità|Profundidade|深さ
+Mode|Modus|Modo|Mode|Modalità|Modo|モード
+Angle · °|Winkel · °|Ángulo · °|Angle · °|Angolo · °|Ângulo · °|角度 · °
+Axis|Achse|Eje|Axe|Asse|Eixo|軸
+Plane|Ebene|Plano|Plan|Piano|Plano|平面
+Copies|Kopien|Copias|Copies|Copie|Cópias|コピー数
+Pattern|Muster|Matriz|Répétition|Ripetizione|Matriz|パターン
+Tool|Werkzeug|Herramienta|Outil|Utensile|Ferramenta|工具
+Material|Werkstoff|Material|Matériau|Materiale|Material|材料
+Feed|Vorschub|Avance|Avance|Avanzamento|Avanço|送り
+Plunge feed|Eintauchvorschub|Avance de penetración|Avance de plongée|Avanzamento in affondo|Avanço de mergulho|突込み送り
+Depth per pass|Tiefe pro Durchgang|Profundidad por pasada|Profondeur par passe|Profondità per passata|Profundidade por passe|1 パスの深さ
+Tool Type|Werkzeugtyp|Tipo de herramienta|Type d'outil|Tipo di utensile|Tipo de ferramenta|工具の種類
+Diameter (mm)|Durchmesser (mm)|Diámetro (mm)|Diamètre (mm)|Diametro (mm)|Diâmetro (mm)|直径 (mm)
+Spindle · rpm|Spindel · U/min|Husillo · rpm|Broche · tr/min|Mandrino · giri/min|Fuso · rpm|主軸 · rpm
+Feed · mm/min|Vorschub · mm/min|Avance · mm/min|Avance · mm/min|Avanzamento · mm/min|Avanço · mm/min|送り · mm/min
+Pass depth · mm|Zustelltiefe · mm|Profundidad de pasada · mm|Profondeur de passe · mm|Profondità di passata · mm|Profundidade do passe · mm|切込み深さ · mm
+End depth · mm|Endtiefe · mm|Profundidad final · mm|Profondeur finale · mm|Profondità finale · mm|Profundidade final · mm|最終深さ · mm
+Finish quality|Oberflächengüte|Calidad de acabado|Qualité de finition|Qualità di finitura|Qualidade de acabamento|仕上げ品質
+Overlap|Überlappung|Solape|Recouvrement|Sovrapposizione|Sobreposição|重なり
+Cut direction|Fräsrichtung|Dirección de corte|Sens de coupe|Direzione di taglio|Direção de corte|切削方向
+Profile side|Profilseite|Lado del perfil|Côté du profil|Lato del profilo|Lado do perfil|輪郭の側
+NEW OPERATION|NEUE BEARBEITUNG|NUEVA OPERACIÓN|NOUVELLE OPÉRATION|NUOVA LAVORAZIONE|NOVA OPERAÇÃO|新しい加工
+OPERATION STACK|BEARBEITUNGSFOLGE|LISTA DE OPERACIONES|LISTE DES OPÉRATIONS|ELENCO LAVORAZIONI|LISTA DE OPERAÇÕES|加工リスト
+SETUPS & OPERATION STACK|AUFSPANNUNGEN & BEARBEITUNGEN|PREPARACIONES Y OPERACIONES|MISES EN POSITION ET OPÉRATIONS|PIAZZAMENTI E LAVORAZIONI|FIXAÇÕES E OPERAÇÕES|段取りと加工リスト
+No operations yet|Noch keine Bearbeitungen|Aún no hay operaciones|Aucune opération|Nessuna lavorazione|Ainda não há operações|加工はまだありません
+CYCLE TIME|ZYKLUSZEIT|TIEMPO DE CICLO|TEMPS DE CYCLE|TEMPO CICLO|TEMPO DE CICLO|加工時間
+SKETCH|SKIZZE|CROQUIS|ESQUISSE|SCHIZZO|ESBOÇO|スケッチ
+SKETCH / FEATURE TREE|SKIZZEN- / FEATUREBAUM|ÁRBOL DE CROQUIS / OPERACIONES|ARBRE DES ESQUISSES / FONCTIONS|ALBERO SCHIZZI / FUNZIONI|ÁRVORE DE ESBOÇOS / RECURSOS|スケッチ / フィーチャツリー
+Snap|Fang|Ajuste a puntos|Accrochage|Aggancio|Encaixe|スナップ
+PROJECT|PROJEKT|PROYECTO|PROJET|PROGETTO|PROJETO|プロジェクト
+PARTS|TEILE|PIEZAS|PIÈCES|PEZZI|PEÇAS|部品
+MODEL VIEW|MODELLANSICHT|VISTA DEL MODELO|VUE DU MODÈLE|VISTA MODELLO|VISTA DO MODELO|モデル表示
+Display|Darstellung|Visualización|Affichage du modèle|Visualizzazione|Exibição|表示スタイル
+STOCK ENVELOPE · MM|ROHTEILMASSE · MM|MEDIDAS DEL MATERIAL · MM|DIMENSIONS DU BRUT · MM|INGOMBRO GREZZO · MM|DIMENSÕES DO BRUTO · MM|素材寸法 · MM
+X size|Größe X|Tamaño X|Taille X|Dimensione X|Tamanho X|X 寸法
+Y size|Größe Y|Tamaño Y|Taille Y|Dimensione Y|Tamanho Y|Y 寸法
+Z size|Größe Z|Tamaño Z|Taille Z|Dimensione Z|Tamanho Z|Z 寸法
+Work position|Werkstückposition|Posición de trabajo|Position pièce|Posizione pezzo|Posição de trabalho|ワーク座標
+Baud rate|Baudrate|Velocidad en baudios|Débit en bauds|Velocità in baud|Taxa de baud|ボーレート
+Rough|Schruppen|Desbaste|Ébauche|Sgrossatura|Desbaste|荒加工
+Profile|Profil|Perfil|Profilage|Profilo|Perfil|輪郭
+Pocket|Tasche|Cajera|Poche|Tasca|Bolsão|ポケット
+Trace|Nachfahren|Trazar|Suivi de tracé|Tracciatura|Traçar|トレース
+Drill|Bohren|Taladrar|Perçage|Foratura|Furar|穴あけ
+Ream|Reiben|Escariar|Alésage|Alesatura|Alargar|リーマ
+Tap|Gewindebohren|Roscar|Taraudage|Maschiatura|Rosquear|タップ
+Engrave|Gravieren|Grabar|Gravure|Incisione|Gravar|彫刻
+Decide later|Später entscheiden|Decidir más tarde|Décider plus tard|Decidi più tardi|Decidir depois|後で決める
+Outside|Außen|Exterior|Extérieur|Esterno|Externo|外側
+Inside|Innen|Interior|Intérieur|Interno|Interno|内側
+Draft|Entwurf|Borrador|Brouillon|Bozza|Rascunho|下書き
+Standard|Standard|Estándar|Standard|Standard|Padrão|標準
+Fine|Fein|Fino|Fin|Fine|Fino|精細
+Climb|Gleichlauf|En concordancia|En avalant|Concorde|Concordante|ダウンカット
+Conventional|Gegenlauf|En oposición|En opposition|Discorde|Discordante|アップカット
+Shaded|Schattiert|Sombreado|Ombré|Ombreggiato|Sombreado|シェーディング
+Wireframe|Drahtmodell|Alámbrico|Filaire|Fil di ferro|Aramado|ワイヤーフレーム
+Hidden lines|Verdeckte Kanten|Líneas ocultas|Lignes cachées|Linee nascoste|Linhas ocultas|隠線
+Transparent shaded|Transparent schattiert|Sombreado transparente|Ombré transparent|Ombreggiato trasparente|Sombreado transparente|透過シェーディング
+Low|Niedrig|Baja|Faible|Bassa|Baixa|低
+Medium|Mittel|Media|Moyenne|Media|Média|中
+High|Hoch|Alta|Élevée|Alta|Alta|高
+Custom...|Eigener Wert...|Personalizado...|Personnalisé...|Personalizzato...|Personalizado...|カスタム...
+No machine selected|Keine Maschine gewählt|Ninguna máquina seleccionada|Aucune machine sélectionnée|Nessuna macchina selezionata|Nenhuma máquina selecionada|機械が選択されていません
+Beginner|Einsteiger|Principiante|Débutant|Principiante|Iniciante|初心者
+Advanced|Experte|Avanzado|Avancé|Avanzato|Avançado|上級
+Dark|Dunkel|Oscuro|Sombre|Scuro|Escuro|ダーク
+Light|Hell|Claro|Clair|Chiaro|Claro|ライト
+Font|Schriftart|Tipo de letra|Police|Carattere|Fonte|フォント
+Bold|Fett|Negrita|Gras|Grassetto|Negrito|太字
+Italic|Kursiv|Cursiva|Italique|Corsivo|Itálico|斜体

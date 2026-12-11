@@ -1,8 +1,11 @@
-"""Build the Windows program with Nuitka as one folder (Nuitka's standalone mode, the --onedir layout).
+"""Build the program with Nuitka as one folder (Nuitka's standalone mode, the --onedir layout).
 
-    python build_nuitka.py              # dist\\BasiCAM CNC\\BasiCAM CNC.exe plus its DLLs
-    python build_nuitka.py --diagnostic # same, with a console window for tracebacks
-    python build_nuitka.py --zip        # also dist\\BasiCAM-CNC-<version>-windows-x64.zip
+    python build_nuitka.py              # dist/BasiCAM CNC/ with "BasiCAM CNC.exe" (Windows) or "basicam-cnc" (Linux)
+    python build_nuitka.py --diagnostic # same, with a console window for tracebacks (Windows)
+    python build_nuitka.py --zip        # also dist/BasiCAM-CNC-<version>-<system>-x64.zip
+
+The folder is the standard Python edition. The Rust module is left out on purpose: packaging/build_packages.py puts
+it into the installers as a separate choice (it goes to accelerator/ beside the program).
 
 The same script runs locally and in .github/workflows/build.yml, so the folder SignPath signs is
 the folder this script produces. Version and product details come from basicam/about.py and end up
@@ -20,7 +23,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 FOLDER = "BasiCAM CNC"
-EXE = "BasiCAM CNC.exe"
+WINDOWS = sys.platform == "win32"
+EXE = "BasiCAM CNC.exe" if WINDOWS else "basicam-cnc"
+SYSTEM = "windows" if WINDOWS else "linux"
 
 # Shipped next to the exe; LICENSE and TERMS_OF_USE.md are also read by Help > Terms of Use and License.
 DATA_FILES = ("LICENSE", "TERMS_OF_USE.md", "THIRD_PARTY_NOTICES.md", "BCCIcon.ico", "ThisIsNotMalware.txt")
@@ -56,7 +61,6 @@ def nuitka_command(version: str, diagnostic: bool) -> list[str]:
         sys.executable, "-m", "nuitka",
         "--mode=standalone",  # one folder, not a self-extracting single file
         "--assume-yes-for-downloads",
-        "--msvc=latest",
         f"--output-dir={DIST}",
         f"--output-folder-name={FOLDER}",
         f"--output-filename={EXE}",
@@ -67,10 +71,13 @@ def nuitka_command(version: str, diagnostic: bool) -> list[str]:
         "--include-package=python_solvespace",
         "--include-package=OCP",
         "--include-module=serial.tools.list_ports",
+        "--include-package-data=basicam",  # basicam/data/*.json
         "--include-package-data=pyvista",
         "--include-package-data=trimesh",
         "--include-package-data=ezdxf",
         "--include-package-data=shapely",
+        "--nofollow-import-to=basicam_rs",  # the Rust expansion is installed beside the program
+        "--no-deployment-flag=excluded-module-usage",  # or Nuitka refuses to import it from there
         "--nofollow-import-to=tests",
         "--nofollow-import-to=tools",
         "--nofollow-import-to=pytest",
@@ -79,8 +86,6 @@ def nuitka_command(version: str, diagnostic: bool) -> list[str]:
         "--nofollow-import-to=IPython",
         "--nofollow-import-to=jupyter_client",
         "--nofollow-import-to=trame",
-        f"--windows-icon-from-ico={windows_icon()}",
-        "--windows-console-mode=" + ("force" if diagnostic else "disable"),
         "--company-name=BasiCAM CNC",
         "--product-name=BasiCAM CNC",
         f"--file-version={numeric}",
@@ -89,8 +94,10 @@ def nuitka_command(version: str, diagnostic: bool) -> list[str]:
         "--copyright=Copyright (C) 2026 BasiCAM CNC contributors. GPL-3.0-or-later.",
         f"--report={DIST / 'nuitka-report.xml'}",
     ]
-    if sys.platform == "win32":
-        cmd += ["--include-module=win32com.client", "--include-module=pythoncom", "--include-module=pywintypes"]
+    if WINDOWS:
+        cmd += ["--msvc=latest", f"--windows-icon-from-ico={windows_icon()}",
+                "--windows-console-mode=" + ("force" if diagnostic else "disable"),
+                "--include-module=win32com.client", "--include-module=pythoncom", "--include-module=pywintypes"]
     for name in DATA_FILES:
         cmd.append(f"--include-data-files={ROOT / name}={name}")
     cmd.append(f"--include-data-dir={ROOT / 'locales'}=locales")
@@ -128,7 +135,7 @@ def finish(version: str, make_zip: bool) -> int:
         return 1
     print(f"Built: {exe}")
     if make_zip:
-        archive = DIST / f"BasiCAM-CNC-{version}-windows-x64"
+        archive = DIST / f"BasiCAM-CNC-{version}-{SYSTEM}-x64"
         shutil.make_archive(str(archive), "zip", root_dir=DIST, base_dir=FOLDER)
         print(f"Zipped: {archive}.zip")
     return 0

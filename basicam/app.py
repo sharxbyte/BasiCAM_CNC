@@ -80,7 +80,7 @@ from basicam.importers import (
 from basicam.materials import MaterialStore, is_hard
 from basicam.machine_profiles import RotaryDeviceDialog
 from basicam.tool_changer import ToolChanger, ToolTable, tool_change_block, tools_not_loaded
-from basicam.about import APP_VERSION, show_terms_dialog
+from basicam.about import APP_VERSION, about_text, show_about_dialog, show_terms_dialog
 from basicam.kill_button import KillButton
 from basicam.toggle_switch import ToggleSwitch
 from basicam.flow_layout import FlowLayout
@@ -124,6 +124,7 @@ from basicam.stock import StockSpec, build_stock_mesh
 from basicam.machine import (
     GrblCapabilities,
     GrblController,
+    open_controller,
     GrblStatus,
     available_serial_ports,
     describe_grbl_message,
@@ -139,6 +140,10 @@ from basicam.sketches import SketchEntity, construction_line
 from basicam.tooling_ui import ToolLibraryDialog
 from basicam.window_fit import WindowFitter, fit_to_screen, make_working_window
 from basicam import ui_visibility
+from basicam import experience
+from basicam.guidance_ui import GuidanceMixin
+from basicam.text_geometry import is_text, regions as text_regions, skipped_parts, tool_paths
+from basicam.text_tool import TextToolMixin, text_mesh
 from basicam.grbl_handshake import Handshake, all_limits_active, describe_pins, limit_diagnostic
 from basicam import machine_readiness as readiness_rules
 from basicam.jog_pad import JogPad
@@ -219,6 +224,8 @@ from basicam.safety import AdvancedSettingsDialog, SafetyGates, mesh_tolerance_s
 from basicam.terminal import CommandValidator, TerminalCore, TerminalDock, TerminalView
 from basicam.operation_stack import OperationDropArea, OperationRow, move_operation, renumber
 from basicam.ui_tips import apply_tooltips
+from basicam.ui_tips import gate as gate_control
+from basicam.ui_tips import install as install_tips
 from basicam.machine_profiles import (
     BedFitDialog,
     ends_from_homing,
@@ -305,6 +312,7 @@ KILL_Z_MACHINE_TOP_MM = 0.0     # machine-coordinate Z at the top stop (GRBL def
 KILL_Z_STOP_MARGIN_MM = 1.0     # stay this far below the stop
 KILL_UNLOCKABLE_ALARMS = {3, 6}  # reset-caused alarms only: 3 = reset while in motion, 6 = homing reset
 KILL_POLL_MS = 100
+NOT_CONNECTED = "Connect the machine first (Machine mode)."
 KILL_SHORTCUT = "Ctrl+Shift+K"  # application-wide: works from every BasiCAM window (v4 Block 3)
 HOMING_TIMEOUT_S = 120.0
 
@@ -1381,6 +1389,9 @@ class CamWorkspaceTabsMixin:
             return
         self.clear_toolpath_preview()
         segs = self._current_toolpath_segments()
+        problems, self._preview_problems = getattr(self, "_preview_problems", []), []
+        if problems:
+            QMessageBox.warning(self, "Preview", "Not shown:\n" + "\n".join(problems[:8]))
         if not segs:
             return
         self.toolpath_player.set_segments(segs)
@@ -1486,16 +1497,35 @@ class CamWorkspaceTabsMixin:
         self.sim_status.setPlainText(text)
 
     def _current_toolpath_segments(self):
+        """The segments of the last program while nothing changed since, else the paths the program would have
+        now (v12: before, a preview without a program drew a box of the stock's size for every operation)."""
         segs = list(getattr(self.toolpath_player, "segments", []))
-        if segs:
+        key = self._toolpath_state_key()
+        made_for = getattr(self, "_segments_key", None)
+        if segs and (made_for is None or made_for == key or self._program_running()):
             return segs
-        ops = list(getattr(self, "operations", []))
         setups = list(getattr(self, "setups", []))
         active_setup = setups[getattr(self, "active_setup_index", 0)] if setups else None
-        out = []
-        for op in ops:
-            out.extend(self.toolpath_dynamics.build_operation_segments(op, setup=active_setup))
+        settings = self._gcode_settings()
+        out, self._preview_problems = [], []
+        for op in self.operations:
+            try:
+                out.extend(self._operation_segments(op, active_setup, settings))
+            except ValueError as error:
+                self._preview_problems.append(f"{op.name}: {error}")
+                self.terminal_core.log("error", f"Preview of {op.name}: {error}")
+        self._segments_key = key
         return out
+
+    def _toolpath_state_key(self) -> int:
+        """Changes when an operation, a sketch, the stock or the setup changes."""
+        stock = getattr(self, "stock_mesh", None)
+        shapes = [(f.feature_id, f.state, np.asarray(f.points, dtype=float).tobytes(), str((f.text or {}).get("polygons", "")),
+                   str((f.text or {}).get("strokes", ""))) for f in self.sketch_workflow.features]
+        setup = self.active_setup
+        return hash((repr([vars(op) for op in self.operations]), tuple(shapes), repr(vars(setup) if hasattr(setup, "__dict__") else setup),
+                     tuple(stock.bounds) if stock is not None and stock.n_points else (),
+                     tuple(float(v.value()) for v in self.stock_dimensions.values())))
 
     def _on_check_collisions_envelope_clicked(self) -> None:
         segs = self._current_toolpath_segments()
@@ -1613,7 +1643,7 @@ class CamWorkspaceTabsMixin:
         self.setup_sheet_preview.setPlainText(
             "Exported CAM package:\n" + "\n".join(f"- {k}: {v}" for k, v in paths.items())
         )
-class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, ConnectionKeeperMixin, CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
+class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, ToolChangeMixin, ConnectionKeeperMixin, CamWorkspaceTabsMixin, WorkspaceBundleMixin, QMainWindow):
     def __init__(self, secondary_host=None) -> None:
         """``secondary_host``: the main window this workflow is a viewport tab of (v5 Block 2). A secondary
         workflow has its own parts, setups, undo history, autosave and .bcam file, but no machine control."""
@@ -1771,6 +1801,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.secondary_workflows: list = []
         self._secondary_tab_current = False
         self._build_ui()
+        self.terminal_core.log("info", about_text().replace("\n", " · "))
         self._load_machine_state()
         self.parts_list.installEventFilter(self)
         self._refresh_scene(reset_camera=False)
@@ -1778,16 +1809,6 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.tracked_work_pos: list[float] = [0.0, 0.0, 0.0]
     def _toggle_tooltips(self, enabled: bool) -> None:
         self.settings.setValue("ui/tooltips_enabled", enabled)
-        for widget in QApplication.allWidgets():
-            if not enabled:
-                tip = widget.toolTip()
-                if tip:
-                    widget.setProperty("_saved_tooltip", tip)
-                    widget.setToolTip("")
-            else:
-                saved = widget.property("_saved_tooltip")
-                if saved:
-                    widget.setToolTip(str(saved))
 
     def render_cad_or_mesh(
         plotter,
@@ -1872,7 +1893,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
                     name=f"sketch-point-{idx}",
                 )
             else:
-                line_mesh = self._sketch_polyline(pts)
+                line_mesh = text_mesh(feat) if is_text(feat) else self._sketch_polyline(pts)
                 if feat.construction:  # pyvista has no line-style option: build dashes as geometry
                     line_mesh = self._dashed(line_mesh)
                 self.plotter.add_mesh(
@@ -1882,6 +1903,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
                     name=f"sketch-entity-{idx}",
                 )
                 ctrl_pts = np.asarray(feat.points, dtype=float)
+                if is_text(feat):
+                    ctrl_pts = ctrl_pts[:1]  # a text moves by its lower-left corner
                 endpoints = pv.PolyData(ctrl_pts)
                 self.plotter.add_mesh(
                     endpoints,
@@ -1981,7 +2004,9 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.terminal)
         self.machine_dock.visibilityChanged.connect(self._terminal_takeover)
         self._build_menus()
+        self._install_guidance()
         apply_tooltips(self)
+        install_tips(lambda: self.settings.value("ui/tooltips_enabled", True, type=bool))
         self._apply_machine_visibility()
         self._set_machine_controls()  # menu commands start disabled until a controller is identified
         self.statusBar().showMessage("Ready")
@@ -2001,7 +2026,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.kill_dock.setWidget(holder)
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.kill_dock)
-        self.main_kill_button.setEnabled(False)
+        self.main_kill_button.setToolTip("Stops the machine at once (the physical E-stop is still the safest).")
+        gate_control(self.main_kill_button, False, NOT_CONNECTED)
         self.kill_button = self.main_kill_button  # v4 Block 3: the one KILL is the window's bottom-right one
         self.terminal.installEventFilter(self)  # the KILL follows the terminal's height
         for panel in (self.machine_dock, self.cam_tabs_dock, self.terminal):
@@ -2359,10 +2385,11 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
     # ------------------------------------------------------------ machine-type visibility (v3 Block 5)
     def machine_traits(self) -> set[str]:
         stock_kind = getattr(getattr(self, "stock_spec", None), "kind", "")
-        return ui_visibility.machine_traits(getattr(self, "current_machine", None), stock_kind)
+        traits = ui_visibility.machine_traits(getattr(self, "current_machine", None), stock_kind)
+        return experience.beginner_traits(traits) if self.safety.beginner_mode else traits
 
     def _show_all_machine_options(self) -> bool:
-        return bool(self.settings.value("ui/show_all_machine_types", False, type=bool))
+        return not self.safety.beginner_mode and bool(self.settings.value("ui/show_all_machine_types", False, type=bool))
 
     def command_available(self, name: str) -> bool:
         rule = ui_visibility.COMMAND_RULES.get(name)
@@ -2387,6 +2414,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         menus_of = getattr(self, "command_menus", {})
 
         def mode_hidden(name: str, mode_rule: str) -> bool:
+            if self._beginner_hides(name):
+                return True
             if other_tab and menus_of.get(name) in WORKFLOW_MENUS:
                 return True  # another workflow tab is shown: its own menus serve it (v5 Block 2)
             return ui_mode is not None and not ui_visibility.shown_in_mode(mode_rule, ui_mode)
@@ -2450,6 +2479,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
                 widget.setVisible(spindle_shown)
             strip.laser_button.setVisible(laser_shown)
             strip.spindle_group.setVisible(spindle_shown or laser_shown)
+        self._apply_beginner_widgets()
         self._refresh_operation_kinds(traits, show_all)
 
     def _hide_empty_menus(self, hidden_titles: set[str] = frozenset()) -> None:
@@ -2475,8 +2505,11 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         traits = self.machine_traits() if traits is None else traits
         show_all = self._show_all_machine_options() if show_all is None else show_all
         kinds = list(ui_visibility.ALL_KINDS) if show_all else ui_visibility.operation_kinds(traits)
+        if self.safety.beginner_mode:
+            kinds = experience.beginner_kinds(kinds)
         current = combo.currentText()
-        if current and current not in kinds:
+        in_use = any(op.kind == current for op in self.operations) or not self.safety.beginner_mode
+        if current and current not in kinds and in_use:
             kinds.append(current)  # an operation of another machine type keeps its kind (never deleted)
         if [combo.itemText(i) for i in range(combo.count())] != kinds:
             combo.blockSignals(True)
@@ -2713,6 +2746,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self._add_command(sketch_menu, "sketch_rectangle", "Rectangle (corner)", "R", lambda *_: self._sketch_hotkey("Rectangle", "Corner"))
         self._add_command(sketch_menu, "sketch_point", "Point", "P", lambda *_: self._sketch_hotkey("Point"))
         self._add_command(sketch_menu, "sketch_arc", "Arc (3 point)", "A", lambda *_: self._sketch_hotkey("Curve", "3 point arc"))
+        self._add_command(sketch_menu, "sketch_text", "Text...", "", lambda *_: self.open_text_tool())
 
         view_menu = self.menuBar().addMenu("View")
         self._add_command(view_menu, "fit_view", "Fit model", "F", self._fit_view)
@@ -2800,7 +2834,6 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             options_menu, "advanced_settings", "Settings > Advanced...", "", self._show_advanced_settings
         )
         self.advanced_settings_action.setToolTip("Safety overrides; each starts off and needs its warning acknowledged.")
-        self.advanced_settings_action.setVisible(not self.safety.beginner_mode)
 
         machine_menu = self.menuBar().addMenu("Machine")
         self._add_command(machine_menu, "machine_inventory", "Machine inventory...", "", lambda *_: self.open_machine_inventory())
@@ -2879,6 +2912,10 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.donate_action = QAction("Donate...", self)
         self.donate_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl("https://paypal.me/sharxbyte")))
         help_menu.addAction(self.donate_action)
+        about_action = QAction("About BasiCAM CNC...", self)
+        about_action.setToolTip("Version, and whether the Rust engine or the standard Python engine is running.")
+        about_action.triggered.connect(lambda *_: show_about_dialog(self))
+        help_menu.addAction(about_action)
 
     def _copy_note(self) -> None:
         QApplication.clipboard().setText(self.note_editor.toPlainText())
@@ -4031,7 +4068,10 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         def xy(coords):
             return [(x, y) for x, y, _z in contours.to_world(coords)]
 
-        regions = [Polygon(xy(r.exterior.coords), [xy(i.coords) for i in r.interiors]) for r in contours.regions]
+        targets = text_regions(feat, contours.plane) if is_text(feat) else contours.regions  # v12: the letters only
+        if is_text(feat) and not targets:
+            raise ValueError(f"{feat.name}: a single-line font has no outline to cut. Use Engrave.")
+        regions = [Polygon(xy(r.exterior.coords), [xy(i.coords) for i in r.interiors]) for r in targets]
         # nested faces from polygonize: a hole's own face is not a separate part
         parts = [r for r in regions if not any(o is not r and o.contains(r.representative_point()) and o.area > r.area for o in regions)]
         params = self._process_params_for(op)
@@ -4360,7 +4400,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         if box is not None:
             box.blockSignals(True)
             box.setChecked(bool(getattr(machine, "indexed_holders", False)))
-            box.setEnabled(machine is not None)
+            gate_control(box, machine is not None, "Choose a machine first (Machine > Machines...).")
             box.blockSignals(False)
         widget.blockSignals(True)
         widget.setRowCount(0)
@@ -4565,9 +4605,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
 
     def _make_controller(self, port: str, baudrate: int, reset_on_open: bool = True):
         """The serial controller; v10 Block 1 reopens without the DTR/RTS reset pulse when asked."""
-        if reset_on_open:
-            return GrblController(str(port), baudrate)
-        return GrblController(str(port), baudrate, reset_on_open=False)
+        return open_controller(str(port), baudrate, reset_on_open)
 
     def _open_controller(self, port: str, baud_text: str, quiet: bool = False) -> bool:
         """Open the port (the owner already confirmed) and start identifying the firmware.
@@ -5162,31 +5200,26 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         for pad in [self.jog_pad] + [p for p in getattr(self, "extra_pads", []) if _alive(p)]:
             pad.set_goto_enabled(goto.allowed, self._why(goto))
         for button in getattr(self, "goto_buttons", []):
-            base = button.property("baseTip") or button.toolTip()
-            button.setProperty("baseTip", base)
-            button.setEnabled(goto.allowed)
-            button.setToolTip(base if goto.allowed else self._why(goto))
+            gate_control(button, goto.allowed, self._why(goto))
         self._refresh_lock_labels()
         if hasattr(self, "main_kill_button"):
-            self.main_kill_button.setEnabled(bool(connected))
+            gate_control(self.main_kill_button, bool(connected), NOT_CONNECTED)
         for button, action in ((self.hold_button, "hold"), (self.resume_button, "resume"),
                                (self.run_program_button, "stream")):
             result = self.readiness(action)
-            button.setEnabled(result.allowed)
-            button.setToolTip("" if result.allowed else self._why(result))
+            gate_control(button, result.allowed, self._why(result))
         for button, action in getattr(self, "machine_action_copies", []):
             if action == "reset":
-                button.setEnabled(bool(connected))
+                gate_control(button, bool(connected), NOT_CONNECTED)
                 continue
             result = self.readiness(action)
-            button.setEnabled(result.allowed)
-            button.setToolTip("" if result.allowed else self._why(result))
+            gate_control(button, result.allowed, self._why(result))
         self._update_preflight_status(connected, identified)
         self._update_machine_tab_gating()
         self._update_motor_hold(connected, identified)
         self.reconnect_button.setVisible(not connected and getattr(self, "_lost_port", None) is not None)
         verify = self.readiness("verify")
-        self.position_verified_box.setEnabled(verify.allowed or self.position_verified)
+        gate_control(self.position_verified_box, verify.allowed or self.position_verified, self._why(verify))
         self._update_spindle_controls(connected, identified)
         self._set_machine_menu_state(connected, identified, state, motion_ok, axes, controller_idle)
         self._refresh_ready_checklist()
@@ -6750,9 +6783,9 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.pattern_rect_box.setVisible(kind == "rect")
         self.pattern_round_box.setVisible(kind != "rect")
         for widget in (self.pattern_centre[0], self.pattern_centre[1], self.pattern_count, self.pattern_angle):
-            widget.setEnabled(kind == "circular")
+            gate_control(widget, kind == "circular", "Only for a circular pattern.")
         for widget in (self.pattern_polygon, self.pattern_vertices, self.pattern_centre_on):
-            widget.setEnabled(kind == "polygon")
+            gate_control(widget, kind == "polygon", "Only for a polygon pattern.")
         if kind == "polygon":
             self.pattern_polygon.blockSignals(True)
             self.pattern_polygon.clear()
@@ -7690,7 +7723,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         if not self._advanced_gcode_allowed():
             QMessageBox.information(
                 self, "Advanced G-code",
-                "Advanced G-code mode is off. Turn it on in Options > Settings > Advanced (not available in Beginner mode).",
+                self._why_no_advanced_gcode(),
             )
             return None
         if isinstance(text, bool):
@@ -7760,13 +7793,22 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self._start_job_lock()
         if self._pump_capable():
             # v5 Block 2: the pump thread streams; a busy window can no longer starve the controller
-            self.program_pump = ProgramPump(self.grbl_controller, program, prepare=self._prepare_stream_line,
-                                            first_number=start_line, gate=self._stream_gate)
+            self.program_pump = self._make_pump(program, start_line)
             self.program_pump.start()
         else:
             self._stream_next()
         self._set_machine_controls()
         return True
+
+    def _make_pump(self, program: list[str], first_number: int) -> ProgramPump:
+        if getattr(self.grbl_controller, "engine", None) is None:
+            return ProgramPump(self.grbl_controller, program, prepare=self._prepare_stream_line,
+                               first_number=first_number, gate=self._stream_gate)
+        from basicam.rust_serial import RustProgramPump, rx_buffer_bytes
+
+        return RustProgramPump(self.grbl_controller, program, prepare=self._prepare_stream_line, first_number=first_number,
+                               stops=self._tool_change_stops, single_block=self.single_block_enabled,
+                               rx_buffer=rx_buffer_bytes(self.grbl_capabilities.options))
 
     def _pump_capable(self) -> bool:
         """Real serial controllers (they carry the port lock) stream on the pump thread."""
@@ -7871,6 +7913,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
 
     def preview_program_segments(self, segments: list, label: str) -> None:
         self.toolpath_player.set_segments(segments)
+        self._segments_key = self._toolpath_state_key()  # shown until the job changes
         self.cycle_estimator = None
         self.render_toolpath_preview()
         self._update_cycle_estimate()
@@ -9022,8 +9065,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         machine = getattr(self, "current_machine", None)
         overrides = bool(connected and identified and self.overrides_enable.isChecked())
         for button in getattr(self, "override_buttons", []):
-            button.setEnabled(overrides)
-        self.overrides_enable.setEnabled(bool(connected and identified))
+            gate_control(button, overrides, "Turn on Enable overrides first." if connected and identified else NOT_CONNECTED)
+        gate_control(self.overrides_enable, bool(connected and identified), NOT_CONNECTED)
         self.stop_program_button.setEnabled(self._program_running())
         running = self._spindle_running()
         reverse = bool(getattr(machine, "spindle_reverse", False))
@@ -9049,26 +9092,24 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             toggle.setText("Spindle ON" if running else "Spindle OFF")
             start = gates[strip.preflight]
             if running:
-                toggle.setEnabled(stop_ok)
-                toggle.setToolTip("" if stop_ok else "A program is running: use Feed hold or KILL.")
+                gate_control(toggle, stop_ok, "A program is running: use Feed hold or KILL.")
             else:
-                toggle.setEnabled(start.allowed)
-                toggle.setToolTip("" if start.allowed else self._why(start))
+                gate_control(toggle, start.allowed, self._why(start))
             toggle.setStyleSheet(f"QPushButton#spindleToggle {{ border: 2px solid "
                                  f"{theme_color('spindle_on') if running else theme_color('spindle_off')}; }}")
             strip.rpm.blockSignals(True)
             strip.rpm.setRange(max(1, low), max(1, high))
             strip.rpm.setValue(int(getattr(self, "_spindle_rpm_value", strip.rpm.value())))
             strip.rpm.blockSignals(False)
-            strip.set_speed_button.setEnabled(bool(running and stop_ok))
-            strip.set_speed_button.setToolTip("Apply the speed now." if running else
-                                              "The spindle is off; the speed is used when it starts.")
-            strip.direction.setEnabled(reverse and not running)
+            gate_control(strip.set_speed_button, bool(running and stop_ok),
+                 "A program is running." if running else "The spindle is off; the speed is used when it starts.")
+            gate_control(strip.direction, reverse and not running, "Stop the spindle first." if reverse else
+                 "This machine's spindle only turns clockwise (Machine > Machines...).")
             if not reverse:
                 strip.direction.setCurrentIndex(0)
             strip.state_label.setText(state_text)
             strip.spindle_group.setTitle("Laser" if laser else "Spindle")
-            strip.laser_button.setEnabled(bool(connected and identified))
+            gate_control(strip.laser_button, bool(connected and identified), NOT_CONNECTED)
         if hasattr(self, "dro_widget"):
             self.dro_widget.set_spindle(rpm or 0.0, bool(connected) and running)
 
@@ -9237,9 +9278,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
                                           "move, so the axes can go limp (it looks like the machine fell asleep).")
             self.motor_hold_button.setVisible(True)
             result = self.readiness("console_setting")
-            self.motor_hold_button.setEnabled(result.allowed)
-            self.motor_hold_button.setToolTip("Sets $1=255 so the motors stay powered between moves (asks first)."
-                                              if result.allowed else self._why(result))
+            gate_control(self.motor_hold_button, result.allowed, self._why(result))
 
     def keep_motors_powered(self) -> bool:
         """$1=255 after confirmation, through the console-settings gate; remembered on the machine."""
@@ -9296,7 +9335,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             text = " ".join(parts)
         label.setText(text)
         self.preflight_start_button.setText("Start preflight again" if running or self.preflight_complete else "Start preflight")
-        self.preflight_start_button.setEnabled(bool(connected and identified))
+        gate_control(self.preflight_start_button, bool(connected and identified), NOT_CONNECTED)
 
     def _add_gated_tab(self, tabs, page, title: str) -> int:
         """A machine tab that can always be opened and looked at; until the preflight is complete its
@@ -9334,6 +9373,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         done = bool(self.preflight_complete)
         for container, banner, page in getattr(self, "gated_tabs", []):
             page.setEnabled(done)
+            page.setProperty("whyDisabled", "" if done else "Complete the preflight first (Preflight tab).")
             banner.setVisible(not done)
             i = tabs.indexOf(container)
             if i >= 0:
@@ -9362,7 +9402,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             label = action.text()
             if not self.command_available(name):
                 label += " (not available on this machine)"
-                editor.setEnabled(False)
+                gate_control(editor, False, "Not available on this machine.")
             form.addRow(label, editor)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -9403,10 +9443,16 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         history_limit.setValue(int(self.HISTORY_LIMIT))
         history_limit.setToolTip("Number of undo steps kept; applies immediately.")
         form.addRow("Undo history", history_limit)
-        beginner = QCheckBox("Beginner mode")
-        beginner.setChecked(self.safety.beginner_mode)
-        beginner.setToolTip("All warnings on, safety overrides off and advanced features hidden.")
-        form.addRow("Experience", beginner)
+        mode_combo = QComboBox()
+        mode_combo.addItems([experience.LABELS[m] for m in experience.MODES])
+        mode_combo.setCurrentText(experience.LABELS[self.safety.mode])
+        mode_combo.setToolTip("How much of the program is shown, and whether safety overrides can be switched on.")
+        form.addRow("Experience", mode_combo)
+        mode_about = QLabel(experience.ABOUT[self.safety.mode])
+        mode_about.setObjectName("mutedText")
+        mode_about.setWordWrap(True)
+        mode_combo.currentIndexChanged.connect(lambda i: mode_about.setText(experience.ABOUT[experience.MODES[i]]))
+        form.addRow("", mode_about)
         grid_font = QSpinBox()
         grid_font.setRange(6, 48)
         grid_font.setSuffix(" px")
@@ -9466,8 +9512,9 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             for token, value in pending_colours.items():
                 self.settings.setValue(f"colors/{token}", value)
             self._apply_theme()
-            if beginner.isChecked() != self.safety.beginner_mode:
-                self._set_beginner_mode(beginner.isChecked())
+            mode = experience.MODES[mode_combo.currentIndex()]
+            if mode != self.safety.mode:
+                self.set_experience_mode(mode)
             self.display_mode.setCurrentText(display_mode.currentText())
             self.orbit_sensitivity = sensitivity.value()
             self.settings.setValue("view/orbit_sensitivity", self.orbit_sensitivity)
@@ -9548,7 +9595,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         return wizard
 
     def _first_run_finished(self, wizard) -> None:
-        self._set_beginner_mode(self.safety.beginner_mode, confirm=False)  # refresh the menus for the answer
+        self.apply_experience_mode()  # refresh the menus for the answer
         self.terminal_core.log("info", "First-time setup saved (Help > Run first-time setup again to change it).")
         if not wizard.setup_machine:
             return
@@ -9556,25 +9603,6 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             self.open_machine_setup()
         else:
             self.open_machine_inventory()  # add the machine first; Machine setup follows on connect
-
-    def _set_beginner_mode(self, enabled: bool, confirm: bool = True) -> bool:
-        """Turn Beginner mode on or off; turning it off asks for confirmation."""
-        if not enabled and confirm:
-            answer = QMessageBox.question(
-                self,
-                "Turn off Beginner mode",
-                "Turning off Beginner mode shows Settings > Advanced and advanced features. "
-                "Safety overrides stay off until you enable them. Continue?",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return False
-        self.safety.set_beginner_mode(enabled)
-        if hasattr(self, "advanced_settings_action"):
-            self.advanced_settings_action.setVisible(not enabled)
-        if hasattr(self, "keyboard_confirm_action"):
-            self.keyboard_confirm_action.setEnabled(not enabled)
-            self.keyboard_confirm_action.setChecked(self.extra_keyboard_confirm)
-        return True
 
     @property
     def extra_keyboard_confirm(self) -> bool:
@@ -9751,6 +9779,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             stock_form.addRow(f"{axis} size", field)
         layout.addLayout(stock_form)
         self.stock_material = QComboBox()
+        self.stock_material.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.stock_material.setMinimumContentsLength(12)  # long names must not push the panel wider than its place
         store = getattr(self, "material_store", None)
         self.stock_material.addItems(
             store.names() if store is not None else [
@@ -10059,6 +10089,10 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.sketch_hint.setObjectName("mutedText")
         self.sketch_hint.setWordWrap(True)
         layout.addWidget(self.sketch_hint)
+        self.text_button = QPushButton("Add text...")
+        self.text_button.setToolTip("Engrave, pocket or cut out text in any installed font, on a flat face or the work plane.")
+        self.text_button.clicked.connect(lambda: self.open_text_tool())
+        layout.addWidget(self.text_button)
 
         # ---- drawing tools (enabled only while a sketch is active)
         self.sketch_kind = QComboBox()
@@ -10275,6 +10309,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             feat = manager.create_feature(
                 entity.kind, plane_label, entity.points, construction=entity.construction,
                 parent_feature_id=None, variant=entity.variant, control_points=entity.control_points,
+                text=getattr(entity, "text", None),
             )
             if entity.construction and entity.kind == "Point":
                 feat.construction = True  # kept reference corners (fillet / chamfer) never get machined
@@ -12463,7 +12498,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         current = getattr(stock, "stock_for", "") if stock is not None else ""
         index = combo.findData(current)
         combo.setCurrentIndex(index if index >= 0 else 0)
-        combo.setEnabled(stock is not None)
+        gate_control(combo, stock is not None, "Assign stock to the part first.")
         combo.blockSignals(False)
 
     def _billet_target_changed(self, _index: int) -> None:
@@ -13672,6 +13707,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         finally:
             self.plotter.suppress_rendering = False
         self.plotter.render()
+        self.refresh_guidance()
 
     def _rebuild_scene(self) -> None:
         self.plotter.clear()
@@ -14453,6 +14489,15 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         ]
         contours = build_contours(group)
         radius = float(op.tool_diameter_mm) / 2.0
+        if is_text(feat) and kind in ("Pocket", "Profile", "Trace", "Engrave"):  # v12 Block 5
+            diameter = float(op.tool_diameter_mm)
+            paths = tool_paths(feat, contours.plane, kind, str(op.profile_side), diameter,
+                               max(0.05, float(op.stepover_ratio)) * diameter)
+            thin = skipped_parts(feat, contours.plane, diameter) if kind == "Pocket" else 0
+            if thin:
+                self.terminal_core.log("warning", f"{op.name}: {thin} part(s) of the letters are thinner than the "
+                                                  f"{diameter:g} mm tool and are left out. Use a smaller tool.")
+            return [[(x, y) for x, y, _z in contours.to_world(p)] for p in paths], None
 
         def xy(uv_path):
             return [(x, y) for x, y, _z in contours.to_world(uv_path)]
@@ -14498,6 +14543,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         for op in ops:
             all_segments.extend(self._operation_segments(op, setup, settings))
         self.toolpath_player.set_segments(all_segments)
+        self._segments_key = self._toolpath_state_key() if single_op_ref is None else 0  # one operation is not the whole job
         if self._is_lathe():
             lathe_problems = self.lathe_violations(all_segments)
             if lathe_problems:
@@ -14758,8 +14804,9 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             self.spindle.blockSignals(False)
         self.feed.blockSignals(True)
         self.stepdown.blockSignals(True)
-        self.feed.setValue(rec.feed_mm_min)
-        self.stepdown.setValue(rec.stepdown_mm)
+        careful = experience.feed_factor(self.safety.mode)  # v12: Beginner starts slower and shallower
+        self.feed.setValue(rec.feed_mm_min * careful)
+        self.stepdown.setValue(rec.stepdown_mm * careful)
         self.feed.blockSignals(False)
         self.stepdown.blockSignals(False)
         self._apply_default_overlap()
@@ -14838,6 +14885,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             header_btn.setStyleSheet(
                 f"QPushButton {{ text-align: left; font-weight: 700; border-left: 8px solid {setup.color}; }}"
             )
+            header_btn.setToolTip("Make this the active setup: new operations go here.")
             header_btn.clicked.connect(lambda checked=False, idx=s_idx: self._select_setup(idx))
             self.operation_stack.addWidget(header_btn)
 
@@ -15292,6 +15340,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             event_type = event.type()
             if event_type == QEvent.Type.Resize:
                 self._position_view_overlay()
+                self._position_empty_hint()
             if event_type == QEvent.Type.KeyPress and self._handle_sketch_key(event):
                 return True
             if event_type == QEvent.Type.KeyPress and event.key() in (
@@ -17266,6 +17315,7 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             return
 
         menu = QMenu(self)
+        text_act = menu.addAction("Edit text...") if is_text(feat) else None
         assign_act = menu.addAction("Assign Tool Operation to Sketch")
         view_op_act = menu.addAction(
             f"View Assigned Operation ({feat.assigned_operation_name})"
@@ -17294,7 +17344,11 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         future_act = menu.addAction("Clear Future operation" if feat.status == "future" else "Mark as Future operation")
 
         chosen = menu.exec(self.sketch_tree.viewport().mapToGlobal(pos))
-        if chosen == assign_act:
+        if chosen is None:
+            return
+        if chosen == text_act:
+            self.open_text_tool(feat)
+        elif chosen == assign_act:
             self.assign_selected_sketch_to_target()
         elif chosen == view_op_act and feat.assigned_operation_name:
             self.statusBar().showMessage(
@@ -17445,6 +17499,8 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
         self.active_sketch_id = feat_id
         if kind == "dim":
             self._edit_single_sketch_dimension(feat_id, dim_id)
+        elif is_text(self.sketch_workflow.get_feature(feat_id)):
+            self.open_text_tool(self.sketch_workflow.get_feature(feat_id))
         else:
             self.edit_selected_sketch_dimensions()
 
@@ -17823,6 +17879,11 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             #viewFooter {{ border-top: 1px solid {COLORS['line']}; border-bottom: 0; }}
             #panelTitle {{ font-size: {font_px(17)}px; font-weight: 650; }}
             #mutedText {{ color: {COLORS['muted']}; font-size: {font_px(11)}px; }}
+            #emptyHint {{ color: {COLORS['text']}; background: {COLORS['panel']}; border: 1px solid {COLORS['line']};
+                          border-radius: 6px; padding: 8px 12px; font-size: {font_px(13)}px; }}
+            #sectionToggle {{ color: {COLORS['muted']}; font-size: {font_px(10)}px; font-weight: 700; border: none;
+                              padding: 2px 0; text-align: left; }}
+            #stepPanel {{ border: none; }}
             #warningText {{ color: {COLORS['warning']}; font-size: {font_px(11)}px; }}
             #readinessReady {{ color: {COLORS['accent_text']}; padding: 7px 4px;
                                border-bottom: 1px solid {COLORS['line']}; }}
@@ -17846,6 +17907,9 @@ class BasiCAMWindow(VirtualMachineMixin, SpindleLoadMixin, SingleBlockMixin, Too
             QPushButton:checked {{ background: {COLORS['accent']}; color: {COLORS['on_accent']}; }}
             QComboBox, QDoubleSpinBox, QSpinBox {{ background: {COLORS['input']};
                 border: 1px solid {COLORS['line']}; padding: 5px; min-height: 21px; }}
+            /* Qt 6.12 leaves a styled spin box without buttons a 1 pixel wide text: take the buttons' width away */
+            QAbstractSpinBox[buttonSymbols="2"]::up-button, QAbstractSpinBox[buttonSymbols="2"]::down-button {{
+                subcontrol-origin: border; width: 0px; }}
             QComboBox::drop-down {{ border: 0; width: 18px; }}
             #machinePanel QPushButton {{ padding: 3px 6px; min-height: 16px; font-size: {font_px(12)}px; }}
             #machinePanel QComboBox, #machinePanel QDoubleSpinBox, #machinePanel QSpinBox {{

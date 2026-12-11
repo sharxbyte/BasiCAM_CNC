@@ -122,6 +122,7 @@ def _serialize_sketch_feature(feat: ParametricSketchFeature) -> dict[str, Any]:
         "corner_radius": float(getattr(feat, "corner_radius", 0.0) or 0.0),
         "regular": bool(getattr(feat, "regular", True)),
         "guide_id": str(getattr(feat, "guide_id", "") or ""),
+        **({"text": feat.text} if getattr(feat, "text", None) else {}),
     }
 
 
@@ -178,6 +179,7 @@ def _deserialize_sketch_feature(data: dict[str, Any]) -> ParametricSketchFeature
         corner_radius=float(data.get("corner_radius", 0.0) or 0.0),
         regular=bool(data.get("regular", True)),
         guide_id=str(data.get("guide_id", "") or ""),
+        text=dict(data["text"]) if isinstance(data.get("text"), dict) else None,
     )
 
 

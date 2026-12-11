@@ -30,6 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from basicam.ui_tips import gate
+
+
 AXES = "XYZ"
 
 
@@ -134,7 +137,7 @@ class ManualCutTab(QWidget):
                 spin.setDecimals(2 if key == "depth" else 1)
             spin.setSuffix(suffix)
             spin.setMaximumWidth(120)
-            spin.setEnabled(False)
+            gate(spin, False, "Calculated from the tool and material. Tick Override to type your own.")
             spin.valueChanged.connect(lambda *_: self.changed.emit())
             override = QCheckBox(f"Override {SHORT[key]}")
             override.setToolTip(f"Type your own {label.lower()} instead of the one calculated from the tool and material.")
@@ -245,7 +248,7 @@ class ManualCutTab(QWidget):
         self.refresh_check()
 
     def _override_toggled(self, key: str, on: bool) -> None:
-        self.value_spins[key].setEnabled(on)
+        gate(self.value_spins[key], on, "Calculated from the tool and material. Tick Override to type your own.")
         if not on:
             self.recalculate()
 
@@ -276,7 +279,8 @@ class ManualCutTab(QWidget):
         self.general_reason.setText("; ".join(general))
         self.general_reason.setStyleSheet(f"color: {self._red};" if general else "")
         allowed = not problems
-        self.run_button.setEnabled(allowed and any(abs(v) > 1e-9 for v in move))
+        gate(self.run_button, allowed and any(abs(v) > 1e-9 for v in move),
+             "The move is refused; see the red fields." if not allowed else "Type a distance first.")
         self.refresh_position()
         return allowed
 
@@ -286,7 +290,7 @@ class ManualCutTab(QWidget):
             self.now_label.setText("Now: position unknown")
             self.target_label.setText("Target: -")
             self.relative_label.setText("")
-            self.relative_home_button.setEnabled(False)
+            gate(self.relative_home_button, False, "The machine position is unknown.")
             return
         work, machine = pos
         move = self.move()
@@ -299,7 +303,7 @@ class ManualCutTab(QWidget):
             self.relative_label.setText("Relative: " + fmt(relative_position(machine, self.relative_zero)))
         else:
             self.relative_label.setText("")
-        self.relative_home_button.setEnabled(self.relative_zero is not None)
+        gate(self.relative_home_button, self.relative_zero is not None, "Use Zero relative first.")
 
     # ------------------------------------------------------------ actions
     def zero_relative(self) -> None:

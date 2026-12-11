@@ -27,6 +27,7 @@ class NewEntity:
     dimensions: list[SketchDimension] = field(default_factory=list)
     regular: bool = True
     guide_id: str = ""
+    text: dict | None = None
 
 
 @dataclass
@@ -286,7 +287,7 @@ def mirror(features: list, centerline) -> EditResult:
         pts = np.asarray([reflect(p) for p in feat.points])
         control = None if feat.control_points is None else np.asarray([reflect(p) for p in feat.control_points])
         index = len(result.add)
-        result.add.append(NewEntity(feat.kind, pts, feat.construction, feat.variant, control))
+        result.add.append(NewEntity(feat.kind, pts, feat.construction, feat.variant, control, text=getattr(feat, "text", None)))
         if feat.kind in ("Point",) + LINE_KINDS:
             result.relations.append(Relation("symmetric", [(feat.feature_id, None), (f"new:{index}", None), (centerline.feature_id, None)]))
     return result
@@ -434,7 +435,7 @@ def move_copy(features: list, delta_world, copy: bool, all_features: list | None
             indexes[feat.feature_id] = len(result.add)
             result.add.append(NewEntity(
                 feat.kind, pts, feat.construction, feat.variant, control,
-                regular=bool(getattr(feat, "regular", True)),
+                regular=bool(getattr(feat, "regular", True)), text=getattr(feat, "text", None),
             ))
         else:
             result.replace[feat.feature_id] = pts

@@ -182,6 +182,7 @@ class ParametricSketchFeature:
     corner_radius: float = 0.0  # v8 Block 3: a square-ended slot's corner radius (0 = sharp)
     regular: bool = True  # polygons: equilateral, vertices on the guide circle (unlocked when it is deleted)
     guide_id: str = ""  # polygons: the construction circle guiding the vertices
+    text: dict | None = None  # v12: a Text entity's settings and letter shapes (text_geometry); points = its frame
 
     @property
     def entity_id(self) -> str:
@@ -892,6 +893,7 @@ class SketchWorkflowManager:
         constraints: list[str] | None = None,
         variant: str = "",
         control_points: np.ndarray | None = None,
+        text: dict | None = None,
     ) -> ParametricSketchFeature:
         self.save_snapshot()
         number = self._next_number()
@@ -909,6 +911,7 @@ class SketchWorkflowManager:
             owner_sketch_id=self.active_owner or "",
             variant=variant,
             control_points=None if control_points is None else np.asarray(control_points, dtype=float).reshape(-1, 3),
+            text=dict(text) if text else None,
         )
         # Auto-project onto curved surface when active_plane is a curved manifold region
         if (
@@ -1238,6 +1241,15 @@ def export_sketches_to_dxf(
         else:
             layer = "SKETCH_UNDERDEFINED"
 
+        if feat.kind == "Text" and feat.text:  # v12: the letters, not their frame
+            from basicam.text_geometry import polylines
+
+            for line in polylines(feat):
+                for p1, p2 in zip(line[:-1], line[1:]):
+                    lines.extend(["0", "LINE", "8", layer, "10", f"{p1[0]:.6f}", "20", f"{p1[1]:.6f}", "30", f"{p1[2]:.6f}",
+                                  "11", f"{p2[0]:.6f}", "21", f"{p2[1]:.6f}", "31", f"{p2[2]:.6f}"])
+            exported_count += 1
+            continue
         if feat.kind == "Point" or len(pts) == 1:
             p = pts[0]
             lines.extend([

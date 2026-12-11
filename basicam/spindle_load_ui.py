@@ -15,6 +15,7 @@ import re
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout
 
+from basicam.ui_tips import gate
 from basicam.localization import source_text
 from basicam.program_pump import code_of
 from basicam.spindle_monitor import SENSITIVITIES, SpindleMonitor
@@ -142,6 +143,9 @@ class SpindleLoadMixin:
         operation = operation_at(list(getattr(self, "stream_lines", []) or []), self._spindle_position()) if cutting else ""
         before = monitor.supported
         reason = monitor.check(status, operation, cutting)
+        tell = getattr(getattr(self, "program_pump", None), "set_load_limits", None)
+        if tell is not None and not reason:  # the engine holds the feed itself; the messages and the spindle stop stay here
+            tell(monitor.limits(operation) if cutting else None)
         if reason:
             self._spindle_alarm(reason)
         elif before != monitor.supported or cutting:
@@ -198,5 +202,5 @@ class SpindleLoadMixin:
         monitor = self._spindle()
         label.setText(monitor.status_text())
         unsupported = monitor.supported is False
-        self.spindle_alarm_box.setEnabled(not unsupported)
-        self.spindle_sensitivity.setEnabled(not unsupported)
+        for control in (self.spindle_alarm_box, self.spindle_sensitivity):
+            gate(control, not unsupported, "This controller does not report the spindle load.")

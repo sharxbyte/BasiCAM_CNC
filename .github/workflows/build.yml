@@ -1,12 +1,21 @@
-# Builds the Windows program with Nuitka (one folder) on a GitHub-hosted runner.
+# Builds both installers and the source zip on GitHub-hosted runners:
+#   BasiCAM-CNC-<version>-windows-x64-setup.exe, BasiCAM-CNC-<version>-linux-x64.run, BasiCAM-CNC-<version>-source.zip
 #
-# Signing (SignPath Foundation) is off until the repository variable SIGNPATH_ENABLED is "true".
-# Then the built folder is submitted to SignPath, and on a version tag the signed zip is
-# attached to the GitHub release. Setup steps: docs/code_signing.md.
+# A pushed version tag, or "Run workflow" with Publish ticked, attaches them to the GitHub release v<version>; the
+# release (and its tag) is only made after both programs were built, installed and started here.
+#
+# Signing (SignPath Foundation) is off until the repository variable SIGNPATH_ENABLED is "true". Then the built
+# Windows folder is submitted to SignPath and the released installer is made from the signed folder.
+# Setup steps: docs/code_signing.md.
 name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Attach the files to the release of this version (makes the tag if needed)"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
@@ -14,7 +23,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     timeout-minutes: 240
     outputs:
@@ -33,15 +42,26 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Tests
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "version=$(python -c 'import build_nuitka;print(build_nuitka.app_version())')" >> "$GITHUB_OUTPUT"
+
+      - name: Tests with the standard engine
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover tests
 
-      - name: Version
-        id: version
-        shell: bash
-        run: echo "version=$(python -c 'import re;print(re.search(r"APP_VERSION = \"([\d.]+)\"", open("basicam/about.py").read()).group(1))')" >> "$GITHUB_OUTPUT"
+      - name: Build and install the Rust expansion
+        shell: pwsh
+        run: ./scripts/build_rust.ps1
+
+      - name: Tests with the Rust engine
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "import basicam.accel as a; print(a.status_line()); assert a.rs"
+          python -m unittest discover tests
 
       - name: Build with Nuitka
         run: python build_nuitka.py
@@ -56,11 +76,124 @@ jobs:
           path: dist/BasiCAM CNC/
           if-no-files-found: error
 
+      - name: Upload the Rust wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows
+          path: dist/wheels/
+          if-no-files-found: error
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+          python packaging/build_packages.py installer
+
+      - name: Install it silently, start both editions, uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\release\*-setup.exe).FullName
+          $folder = "$env:RUNNER_TEMP\BasiCAM test"
+          foreach ($engine in 'rust', 'standard') {
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/LANG=de',"/DIR=`"$folder`"","/COMPONENTS=`"program,engine,engine\$engine`"" -Wait -PassThru
+            if ($p.ExitCode) { throw "Setup ended with $($p.ExitCode)" }
+            $p = Start-Process "$folder\BasiCAM CNC.exe" -ArgumentList '--self-test','report.txt' -Wait -PassThru
+            $report = Get-Content report.txt -Raw -Encoding utf8
+            $report
+            if ($p.ExitCode) { throw "The $engine edition does not work" }
+            if ($report -notmatch 'Language: de-DE') { throw 'The language was not passed on' }
+            if (($report -match 'Engine: Native Rust') -ne ($engine -eq 'rust')) { throw "Wrong engine in the $engine edition" }
+          }
+          Start-Process "$folder\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 5
+          if (Test-Path "$folder\BasiCAM CNC.exe") { throw 'The program is still there after uninstalling' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows
+          path: dist/release/*-setup.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04 # an older system library, so the program also starts on older distributions
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf libegl1 libgl1 libglu1-mesa libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-shape0 libxcb-xinerama0 libdbus-1-3 fontconfig fonts-dejavu-core
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Tests with the standard engine
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover tests
+
+      - name: Build and install the Rust expansion
+        run: bash scripts/build_rust.sh
+
+      - name: Tests with the Rust engine
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "import basicam.accel as a; print(a.status_line()); assert a.rs"
+          python -m unittest discover tests
+
+      - name: Build with Nuitka
+        run: python build_nuitka.py
+
+      - name: Installer
+        run: python packaging/build_packages.py installer
+
+      - name: Install it unattended, start both editions, uninstall
+        run: |
+          folder="$RUNNER_TEMP/BasiCAM test"
+          for engine in rust standard; do
+            bash dist/release/*.run --yes --lang de-DE --dir "$folder" --edition "$engine"
+            (cd / && "$folder/basicam-cnc" --self-test "$RUNNER_TEMP/report.txt") || { cat "$RUNNER_TEMP/report.txt"; exit 1; }
+            grep -q 'Language: de-DE' "$RUNNER_TEMP/report.txt"
+            if [ "$engine" = rust ]; then grep -q 'Engine: Native Rust' "$RUNNER_TEMP/report.txt"; else grep -q 'Engine: Standard Python' "$RUNNER_TEMP/report.txt"; fi
+          done
+          "$folder/uninstall.sh" --yes
+          test ! -e "$folder"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-linux
+          path: dist/release/*.run
+          if-no-files-found: error
+
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 packaging/build_packages.py source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-source
+          path: dist/release/*-source.zip
+          if-no-files-found: error
+
   sign:
-    needs: build
+    needs: windows
     if: vars.SIGNPATH_ENABLED == 'true'
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Submit signing request to SignPath
         uses: signpath/github-action-submit-signing-request@v1
         with:
@@ -69,38 +202,65 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.windows.outputs.artifact-id }}
           wait-for-completion: true
-          output-artifact-directory: signed/BasiCAM CNC
+          output-artifact-directory: dist/BasiCAM CNC
 
-      - name: Zip the signed folder
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows
+          path: dist/wheels
+
+      - name: Installer from the signed folder
         shell: pwsh
-        run: Compress-Archive -Path "signed/BasiCAM CNC" -DestinationPath "BasiCAM-CNC-${{ needs.build.outputs.version }}-windows-x64.zip"
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+          python -m pip install pillow
+          python packaging/build_packages.py installer
 
       - uses: actions/upload-artifact@v4
         with:
-          name: BasiCAM-CNC-${{ needs.build.outputs.version }}-windows-x64
-          path: BasiCAM-CNC-${{ needs.build.outputs.version }}-windows-x64.zip
+          name: signed-windows
+          path: dist/release/*-setup.exe
+          if-no-files-found: error
 
   release:
-    needs: [build, sign]
-    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED == 'true'
+    needs: [windows, linux, source, sign]
+    # "sign" is skipped while signing is off; everything else has to succeed
+    if: >-
+      !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.source.result == 'success'
+      && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+      && (startsWith(github.ref, 'refs/tags/v') || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
-          name: BasiCAM-CNC-${{ needs.build.outputs.version }}-windows-x64
+          pattern: installer-*
+          path: files
+          merge-multiple: true
 
-      - name: Attach the signed zip to the release
+      - uses: actions/download-artifact@v4
+        if: needs.sign.result == 'success'
+        with:
+          name: signed-windows
+          path: files
+
+      - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.windows.outputs.version }}
         run: |
-          ZIP="BasiCAM-CNC-${{ needs.build.outputs.version }}-windows-x64.zip"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP" --clobber --repo "$GITHUB_REPOSITORY"
+          ls -l files
+          (cd files && sha256sum * > SHA256SUMS.txt)
+          notes="docs/releases/$TAG.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --clobber
+          elif [ -f "$notes" ]; then
+            gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "BasiCAM CNC ${TAG#v}" --notes-file "$notes"
           else
-            gh release create "$TAG" "$ZIP" --title "BasiCAM CNC ${TAG#v}" --generate-notes --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "BasiCAM CNC ${TAG#v}" --generate-notes
           fi

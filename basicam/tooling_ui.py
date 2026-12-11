@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 from pyvistaqt import QtInteractor
 
+from basicam.ui_tips import gate
 from basicam.tooling import (
     TOOL_TYPES,
     ToolDefinition,
@@ -81,7 +82,7 @@ class ToolLibraryDialog(QDialog):
         if picker:  # nothing chosen yet: OK stays disabled until a tool is clicked
             self.inventory.setCurrentRow(-1)
             self.selected_index = -1
-            self.ok_button.setEnabled(False)
+            gate(self.ok_button, False, "Choose a tool first.")
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -292,7 +293,7 @@ class ToolLibraryDialog(QDialog):
         footer.addWidget(note, 1)
         if self.picker:
             self.ok_button = QPushButton("OK")
-            self.ok_button.setEnabled(False)  # until a tool is selected
+            gate(self.ok_button, False, "Choose a tool first.")
             self.ok_button.clicked.connect(self.accept)
             cancel = QPushButton("Cancel")
             cancel.clicked.connect(self.reject)
@@ -463,7 +464,7 @@ class ToolLibraryDialog(QDialog):
 
     def _select_tool(self, index: int) -> None:
         if getattr(self, "ok_button", None) is not None:
-            self.ok_button.setEnabled(0 <= index < len(self.tools))
+            gate(self.ok_button, 0 <= index < len(self.tools), "Choose a tool first.")
         if not 0 <= index < len(self.tools):
             return
         self.selected_index = index

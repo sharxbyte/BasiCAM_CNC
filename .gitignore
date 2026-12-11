@@ -17,3 +17,5 @@ tests/test_roadmap.py
 tests/test_v10_*.py
 tests/test_v11_*.py
 .claudeignore
+tests/test_v12_*.py
+target/

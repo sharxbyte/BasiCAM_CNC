@@ -67,57 +67,33 @@ class Material:
         )
 
 
-def _m(name, family, density, conductive=False, no=(), aliases=()):
-    processes = {p: p not in no for p in PROCESSES}
-    return Material(name, family, density, processes, conductive, aliases=list(aliases))
+def _shipped() -> list[tuple[Material, str]]:
+    """``data/materials.json``, checked: each material with the release it was added in."""
+    from basicam.data import DataError, check, is_number, is_texts, load
+
+    rules = {
+        "name": lambda v: isinstance(v, str) and bool(v), "family": lambda v: v in FAMILIES,
+        "density_g_cm3": lambda v: is_number(v) and v > 0, "conductive": lambda v: isinstance(v, bool),
+        "not_for": lambda v: is_texts(v) and set(v) <= set(PROCESSES), "why_not": lambda v: isinstance(v, str),
+        "machinability_pct": lambda v: is_number(v) and v > 0, "surface_speed_sfm": lambda v: is_number(v) and v > 0,
+        "chip_load_factor": lambda v: is_number(v) and 0 < v <= 3, "aliases": is_texts,
+        "notes": lambda v: isinstance(v, str), "added_in": lambda v: isinstance(v, str),
+    }
+    out = []
+    for row in load("materials.json")["materials"]:
+        name = row.get("name", "?") if isinstance(row, dict) else "?"
+        check(f"materials.json: {name}", row, rules, required=("name", "family", "density_g_cm3"))
+        if any(m.name == name for m, _added in out):
+            raise DataError(f"materials.json: {name} is listed twice")
+        out.append((Material.from_dict({**row, "processes": {p: False for p in row.get("not_for", ())}}), row.get("added_in", "")))
+    return out
 
 
-def _steel(name, density, machinability, sfm, chip, aliases=(), notes=""):
-    """Factory-annealed (soft, as delivered) high-carbon and tool steels. Hardened stock cannot be cut with
-    these values. Speeds are for high-speed-steel cutters, dry or with light coolant."""
-    processes = {p: True for p in PROCESSES}
-    return Material(name, "metal", density, processes, True, notes, machinability, sfm, chip,
-                    [name.split()[0], *aliases])
-
-
-ANNEALED_STEELS: list[Material] = [
-    _steel("1075 high-carbon steel (annealed)", 7.85, 48, 75, 0.90, ("AISI 1075", "C75", "1.1248")),
-    _steel("1084 high-carbon steel (annealed)", 7.85, 45, 70, 0.90, ("AISI 1084",)),
-    _steel("1095 high-carbon steel (annealed)", 7.85, 42, 65, 0.85, ("AISI 1095", "C100", "1.1274")),
-    _steel("W2 tool steel (annealed)", 7.84, 45, 70, 0.85, ("AISI W2", "water-hardening tool steel", "1.2833")),
-    _steel("O1 tool steel (annealed)", 7.83, 42, 65, 0.85, ("AISI O1", "oil-hardening tool steel", "1.2510", "gauge plate")),
-    _steel("15N20 nickel alloy steel (annealed)", 7.85, 40, 60, 0.85, ("75Ni8", "1.5634")),
-    _steel("80CrV2 alloy steel (annealed)", 7.85, 40, 60, 0.85, ("10CrV2", "1080+", "1.2235")),
-    _steel("5160 spring steel (annealed)", 7.85, 55, 85, 0.90, ("AISI 5160", "60Cr3", "1.7177")),
-    _steel("HSS M2 high-speed steel (annealed)", 8.16, 35, 50, 0.75, ("M2", "AISI M2", "high speed steel", "HS6-5-2", "1.3343"),
-           "Use carbide or cobalt cutters."),
-]
-
-
-DEFAULT_MATERIALS: list[Material] = [
-    _m("Unspecified", "other", 1.0),
-    _m("Aluminum", "metal", 2.70, True),
-    _m("Brass", "metal", 8.50, True),
-    _m("Bronze", "metal", 8.80, True),
-    _m("Copper", "metal", 8.96, True),
-    _m("Mild steel", "metal", 7.85, True),
-    *ANNEALED_STEELS,
-    _m("Stainless steel", "metal", 8.00, True),
-    _m("Titanium", "metal", 4.43, True),
-    _m("Plastic", "plastic", 1.20, no=("plasma", "wire_edm")),
-    _m("Acrylic (PMMA)", "plastic", 1.18, no=("plasma", "wire_edm")),
-    _m("Polycarbonate", "plastic", 1.20, no=("plasma", "wire_edm", "laser")),  # laser: fumes/poor edge
-    _m("PVC", "plastic", 1.40, no=("plasma", "wire_edm", "laser")),  # laser: releases chlorine gas
-    _m("Wood (soft)", "wood", 0.45, no=("plasma", "wire_edm")),
-    _m("Wood (hard)", "wood", 0.75, no=("plasma", "wire_edm")),
-    _m("Plywood", "wood", 0.60, no=("plasma", "wire_edm")),
-    _m("MDF", "wood", 0.75, no=("plasma", "wire_edm")),
-    _m("Carbon fiber", "composite", 1.60, no=("plasma", "wire_edm"), aliases=("Carbon fibre",)),
-    _m("Foam", "foam", 0.05, no=("plasma", "wire_edm", "waterjet")),
-    _m("Glass", "glass", 2.50, no=("plasma", "wire_edm", "mill", "lathe")),
-    _m("Stone", "stone", 2.70, no=("plasma", "wire_edm", "laser")),
-    _m("Other", "other", 1.0),
-]
+_SHIPPED = _shipped()
+DEFAULT_MATERIALS: list[Material] = [m for m, _added in _SHIPPED]
+# Factory-annealed (soft, as delivered) high-carbon and tool steels. Hardened stock cannot be cut with these
+# values. Speeds are for high-speed-steel cutters, dry or with light coolant.
+ANNEALED_STEELS: list[Material] = [m for m, added in _SHIPPED if added == "v11"]
 
 
 _library: dict[str, Material] = {m.name: m for m in DEFAULT_MATERIALS}  # the library as last read or saved

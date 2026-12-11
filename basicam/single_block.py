@@ -69,6 +69,9 @@ class SingleBlockMixin:
 
     def set_single_block(self, on: bool) -> None:
         self.single_block_enabled = bool(on)
+        tell = getattr(getattr(self, "program_pump", None), "set_single_block", None)
+        if tell is not None:
+            tell(bool(on))
         box = getattr(self, "single_block_box", None)
         if box is not None and box.isChecked() != bool(on):
             box.blockSignals(True)

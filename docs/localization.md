@@ -7,6 +7,7 @@ installed; a change applies the next time the program starts.
 |---|---|
 | English (US) | Built in, the default |
 | English (UK / International) | `locales/en-GB.json`, ships with the program |
+| Deutsch, Español, Français, Italiano, Português (Brasil), 日本語 | `locales/*.json`, ship with the program: menus, commands and common controls |
 | Any other | A language pack you install |
 
 ## Installing a pack
@@ -14,6 +15,10 @@ installed; a change applies the next time the program starts.
 Use **Options > Language / Localization > Install language pack...** and pick a `.json` or `.qm` file. The file is checked and
 copied to `%LOCALAPPDATA%\BasiCAM CNC\locales`. You can also put it there, or in the `locales` folder beside the program, yourself.
 A pack that cannot be read is left out of the list.
+
+The six packs above are partial and have not been checked by native speakers. They are made from `tools/locale_table.tsv` with
+`python tools/build_locales.py`; corrections go into that table. Safety warnings are left out on purpose and stay in English until a
+native speaker has checked them.
 
 A text that a pack does not translate is shown in American English.
 

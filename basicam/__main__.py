@@ -6,6 +6,10 @@ def run() -> int:
         from basicam.import_worker import worker_main
 
         return worker_main(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":  # check an installed build without a window
+        from basicam.self_test import run as self_test
+
+        return self_test(sys.argv[2])
     from basicam.app import main
 
     return main()

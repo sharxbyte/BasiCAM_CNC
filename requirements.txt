@@ -12,6 +12,7 @@ vtk>=9.3
 # Geometry / import
 numpy>=1.26
 trimesh>=4.4
+scipy>=1.11  # trimesh needs it to split an STL into bodies for the solid conversion
 ezdxf>=1.3
 cadquery-ocp>=8.0.1
 
@@ -32,6 +33,9 @@ nuitka>=4.0
 ordered-set>=4.1
 zstandard>=0.22
 pillow>=10.0  # converts the PNG app icon to a Windows .ico at build time
+
+# Building the Rust expansion (optional; also needs a Rust toolchain, see scripts/build_rust.*)
+maturin>=1.7
 
 # Optional: extra CAD view helpers. The app runs without it (guarded import).
 pyvista-cad

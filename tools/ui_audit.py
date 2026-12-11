@@ -192,6 +192,14 @@ def screen_duplicates(window) -> list[tuple[str, str]]:
     return found
 
 
+def why_disabled(widget) -> bool:
+    """v12 Block 4: a disabled control, or the disabled box around it, says why (its own tip changes, or a
+    banner or label beside it does)."""
+    from basicam.ui_tips import disabled_reason
+
+    return bool(disabled_reason(widget))
+
+
 def static_checks(window) -> list[tuple[str, str]]:
     report: list[tuple[str, str]] = []
     stored = attribute_ids(window)
@@ -209,9 +217,10 @@ def static_checks(window) -> list[tuple[str, str]]:
         if not wired:
             report.append(("unwired", describe(obj)))
         tip = obj.toolTip().strip()
-        # Tool tips are only required where a control needs explaining; a missing one is a note.
-        if not tip and not isinstance(obj, QAction):
-            notes.append(("no-tooltip", describe(obj)))
+        if not tip and not isinstance(obj, QAction):  # v12 Block 4: every control has one
+            report.append(("no-tooltip", describe(obj)))
+        if isinstance(obj, QWidget) and not obj.isEnabled() and not why_disabled(obj):
+            report.append(("no-reason", f"{describe(obj)}: disabled without saying why"))
         if text and tip and tip.casefold() == text.casefold() and not isinstance(obj, QAction):
             report.append(("tooltip-equals-label", describe(obj)))
         if len(text) > MAX_LABEL:
@@ -237,6 +246,7 @@ def fire_checks(window) -> list[tuple[str, str]]:
         mock.patch.object(QMessageBox, "warning", return_value=cancel),
         mock.patch.object(QMessageBox, "critical", return_value=cancel),
         mock.patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok),
+        mock.patch.object(QMessageBox, "about", return_value=None),
         mock.patch.object(QMessageBox, "exec", return_value=int(cancel)),
         mock.patch.object(QDialog, "exec", return_value=0),
         mock.patch("PySide6.QtPrintSupport.QPrintDialog.exec", return_value=0),  # has its own exec: opens the real one
@@ -319,6 +329,10 @@ def extra_windows(window) -> list:
     actions = {"home": lambda: None, "unlock": lambda: None, "hold": lambda: None, "kill": lambda: None}
     preflight = PreflightDialog(None, "XYZ", window, pad=pad, actions=actions)
     limits = LimitSwitchTestDialog(window, axes="XYZ", settings={5: 0}, firmware="grbl", send_setting=lambda line: None)
+    from basicam.ui_tips import fill_tips
+
+    for dialog in (ports, preflight, limits):
+        fill_tips(dialog)  # what the application-wide filter does when a window opens
     return [ports, preflight, limits]
 
 
@@ -341,7 +355,9 @@ def run(fire: bool = False) -> list[tuple[str, str]]:
 
         with mock.patch.object(app_module, "QSettings", side_effect=factory), mock.patch.dict(
             os.environ, {"LOCALAPPDATA": tmp}
-        ), mock.patch("basicam.machine.list_ports.comports", return_value=[]),                 mock.patch("basicam.machine.serial.Serial", side_effect=no_port):
+        ), mock.patch("basicam.machine.list_ports.comports", return_value=[]),                 mock.patch("basicam.machine.serial.Serial", side_effect=no_port), \
+                mock.patch("basicam.app.open_controller", side_effect=no_port), \
+                mock.patch("basicam.connection_keeper.open_controller", side_effect=no_port):
             report: list[tuple[str, str]] = []
             # each pass gets a fresh window: firing changes the workspace (adds setups, deletes operations)
             for label, kw in (("", None),) + MACHINE_TYPES:

@@ -17,6 +17,7 @@ from shapely.ops import linemerge, polygonize, unary_union
 
 from basicam.sketch_solver import plane_for, reference_points
 from basicam.sketch_workflow import is_construction_entity
+from basicam.text_geometry import is_text, regions as text_regions, strokes as text_strokes
 
 GAP_TOLERANCE_MM = 0.01
 GAP_SEARCH_MM = 1.0  # an end this close to another (but not on it) is a gap, not an open end
@@ -50,7 +51,7 @@ def _polyline_uv(feat, plane) -> list[tuple[float, float]]:
 
 
 def _cuttable(features):
-    return [f for f in features if not is_construction_entity(f) and f.kind != "Point" and len(f.points) >= 2]
+    return [f for f in features if not is_construction_entity(f) and f.kind not in ("Point", "Text") and len(f.points) >= 2]
 
 
 def build_contours(features: list) -> SketchContours:
@@ -64,6 +65,15 @@ def build_contours(features: list) -> SketchContours:
         if len(uv) >= 2:
             lines.append(LineString(uv))
             owners.append(feat.feature_id)
+    for feat in features:  # v12: the letters of a text, counters included, are islands like any other outline
+        if is_text(feat) and not is_construction_entity(feat):
+            for letter in text_regions(feat, plane):
+                for ring in _rings(letter):
+                    lines.append(LineString(ring))
+                    owners.append(feat.feature_id)
+            for stroke in text_strokes(feat, plane):
+                lines.append(stroke)
+                owners.append(feat.feature_id)
     for feat in features:
         if is_construction_entity(feat):
             continue

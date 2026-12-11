@@ -86,6 +86,20 @@ class SpindleMonitor:
         learned = [f"{name}: {b.value:.0f} %" for name, b in self.baselines.items() if b.count >= LEARN_SAMPLES]
         return "Watching" + (f" · baseline {learned[-1]}" if learned else " · learning")
 
+    def limits(self, operation: str) -> tuple[float | None, float | None, float, int] | None:
+        """(lowest load, highest load, stall ratio, reports in a row) that check() would accept now, for the Rust
+        engine's own feed hold; None while the alarm is off or has tripped."""
+        if not self.enabled or not self.supported or self.tripped:
+            return None
+        drop_ratio, stall_ratio, needed = THRESHOLDS.get(self.sensitivity, THRESHOLDS["Medium"])
+        base = self.baselines.get(operation or "", _Baseline())
+        if base.count < LEARN_SAMPLES or base.value < MIN_BASELINE_LOAD:
+            return None, None, stall_ratio, needed
+        floor = base.value * drop_ratio
+        if self.idle_load is not None:
+            floor = max(floor, self.idle_load + (base.value - self.idle_load) * drop_ratio)
+        return floor, base.value * SPIKE.get(self.sensitivity, SPIKE["Medium"]), stall_ratio, needed
+
     def check(self, status, operation: str, cutting: bool) -> str:
         """Feed one status report; returns an alarm message ("" when all is well)."""
         self.note_report(status)

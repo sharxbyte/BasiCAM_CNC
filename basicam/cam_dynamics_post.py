@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -570,6 +571,8 @@ class PostProcessorCompiler:
         lines.append(units_code)
         lines.append("G90")
         lines.append(work_offset if work_offset in ("G54", "G55", "G56", "G57", "G58", "G59") else "G54")
+        if "G17" not in self.spec.program_header:
+            lines.append("G17")  # a controller left in G18 / G19 would read arcs in the wrong plane
         for hdr in self.spec.program_header:
             lines.append(hdr)
 
@@ -579,6 +582,9 @@ class PostProcessorCompiler:
         inverse_time = False
         active_tool: str | None = None
         pending_start: list[str] = []
+        # Where the tool is before the first rapid: "low" = unknown, perhaps on the part zero (program start, or
+        # a change by hand): straight up first. "high" = above everything after an automatic change: across, then down.
+        approach = "low"
         if coolant and self.spec.coolant_command:
             lines.append(self.spec.coolant_command)
 
@@ -593,6 +599,7 @@ class PostProcessorCompiler:
                     lines.extend(block)
                     if block:
                         active_rpm = None  # the spindle restarts after a change
+                        approach = "high" if any(re.search(r"\bM0?6\b", line) for line in block) else "low"
                     active_tool = tool
                 lines.append(f"; Operation: {op_name}" + (f" · Tool: {tool}" if tool else ""))
                 if op_start_lines is not None:
@@ -619,6 +626,10 @@ class PostProcessorCompiler:
             words = "".join(f" {name}{float(value):.3f}" for name, value in sorted(rotary.items()))
             turned = any(abs(float(rotary[n]) - float(active_rotary.get(n, rotary[n]))) > 1e-9 for n in rotary)
             if gcode_cmd == "G0":
+                if approach == "low":
+                    lines.append(f"G0 Z{z:.{digits}f}")
+                elif approach == "high":
+                    lines.append(f"G0 X{x:.{digits}f} Y{y:.{digits}f}{words}")
                 lines.append(f"G0 X{x:.{digits}f} Y{y:.{digits}f} Z{z:.{digits}f}{words}")
             elif turned:
                 # moves that turn a rotary axis use inverse-time feed: F = 1 / minutes for the move
@@ -636,6 +647,7 @@ class PostProcessorCompiler:
                     lines.append("G94")
                     inverse_time = False
                 lines.append(f"G1 X{x:.{digits}f} Y{y:.{digits}f} Z{z:.{digits}f}{words} F{feed:.{2 if inches else 1}f}")
+            approach = ""
             active_rotary.update(rotary)
             if meta_lines.get("beam_off"):
                 lines.extend(str(l) for l in meta_lines["beam_off"])

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from basicam.experience import ADVANCED, BEGINNER, MODES, STANDARD
 from basicam.mesh_solid import MESH_TOLERANCE_MM
 
 
@@ -73,7 +74,8 @@ NEVER_OVERRIDABLE: frozenset[str] = frozenset(
     {"hard_limits", "keep_out_zones", "collision_alarms", "generate_from_underdefined_sketch"}
 )
 
-BEGINNER_KEY = "ui/beginner_mode"
+MODE_KEY = "ui/experience_mode"
+BEGINNER_KEY = "ui/beginner_mode"  # up to 1.7: read once, then kept in step for older versions
 MESH_TOLERANCE_KEY = "import/mesh_tolerance_mm"
 FIRST_RUN_DONT_ASK_KEY = "first_run/dont_ask_again"
 
@@ -92,14 +94,40 @@ class SafetyGates:
     def __init__(self, settings) -> None:
         self.settings = settings
 
-    # --- beginner mode -------------------------------------------------
+    # --- experience mode -------------------------------------------------
+    @property
+    def mode(self) -> str:
+        """'beginner', 'standard' or 'advanced'; installs up to 1.7 only know beginner mode on or off."""
+        mode = str(self.settings.value(MODE_KEY, "") or "").casefold()
+        if mode in MODES:
+            return mode
+        return BEGINNER if _as_bool(self.settings.value(BEGINNER_KEY, False)) else STANDARD
+
+    def set_mode(self, mode: str, acknowledged: bool = False) -> str:
+        """Advanced needs its warning acknowledged. Leaving Advanced, or choosing Beginner, switches every
+        override off: the ones set in Advanced never had their own warning read. Returns the mode now set."""
+        mode = mode if mode in MODES else STANDARD
+        previous = self.mode
+        if mode == ADVANCED and previous != ADVANCED and not acknowledged:
+            return previous
+        if mode == BEGINNER or (previous == ADVANCED and mode != ADVANCED):
+            self.reset_all()
+        self.settings.setValue(MODE_KEY, mode)
+        self.settings.setValue(BEGINNER_KEY, mode == BEGINNER)
+        return mode
+
     @property
     def beginner_mode(self) -> bool:
-        return _as_bool(self.settings.value(BEGINNER_KEY, False))
+        return self.mode == BEGINNER
+
+    @property
+    def advanced_mode(self) -> bool:
+        return self.mode == ADVANCED
 
     def set_beginner_mode(self, enabled: bool) -> None:
-        self.settings.setValue(BEGINNER_KEY, bool(enabled))
-        if enabled:
+        if enabled != self.beginner_mode or not enabled:
+            self.set_mode(BEGINNER if enabled else (STANDARD if self.beginner_mode else self.mode))
+        elif enabled:
             self.reset_all()
 
     # --- gates -----------------------------------------------------------
@@ -112,10 +140,11 @@ class SafetyGates:
         return _as_bool(self.settings.value(f"safety/{key}", False))
 
     def set_allowed(self, key: str, enabled: bool, acknowledged: bool = False) -> bool:
-        """Switch a gate. Turning one on needs the warning acknowledged; returns the new state."""
+        """Switch a gate. Turning one on needs its warning acknowledged (in Advanced mode the warning of the
+        mode covers it); returns the new state."""
         if key in NEVER_OVERRIDABLE or key not in RULES_BY_KEY:
             return False
-        if enabled and (not acknowledged or self.beginner_mode):
+        if enabled and (self.beginner_mode or not (acknowledged or self.advanced_mode)):
             return self.allows(key)
         self.settings.setValue(f"safety/{key}", bool(enabled))
         return self.allows(key)
@@ -157,7 +186,8 @@ class AdvancedSettingsDialog(QDialog):
         self.gate_boxes: dict[str, QCheckBox] = {}
         self.ack_boxes: dict[str, QCheckBox] = {}
         layout = QVBoxLayout(self)
-        intro = QLabel("These switches allow rules to be broken. Each starts off and needs its warning acknowledged.")
+        intro = QLabel("These switches allow rules to be broken. Each starts off" + (
+            "." if gates.advanced_mode else " and needs its warning acknowledged."))
         intro.setWordWrap(True)
         layout.addWidget(intro)
         for rule in SAFETY_RULES:
@@ -173,7 +203,8 @@ class AdvancedSettingsDialog(QDialog):
             on = gates.allows(rule.key)
             ack.setChecked(on)
             gate.setChecked(on)
-            gate.setEnabled(on)
+            gate.setEnabled(on or gates.advanced_mode)
+            ack.setVisible(not gates.advanced_mode)
             ack.toggled.connect(lambda checked, g=gate: self._ack_changed(g, checked))
             box_layout.addWidget(ack)
             box_layout.addWidget(gate)

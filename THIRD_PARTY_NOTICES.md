@@ -24,9 +24,12 @@ available from its project.
 | Matplotlib | PSF-based Matplotlib license | https://matplotlib.org |
 | Pillow | MIT-CMU | https://python-pillow.org |
 | pooch, scooby, qtpy, platformdirs, pyparsing, fonttools | BSD-3-Clause / MIT | see each project |
+| PyO3, rust-numpy (Rust expansion) | MIT / Apache-2.0; BSD-2-Clause | https://pyo3.rs |
+| rayon, crossbeam, memmap2, rustybuzz (Rust expansion) | MIT / Apache-2.0 | https://crates.io |
+| serialport-rs (Rust expansion) | MPL-2.0 | https://github.com/serialport/serialport-rs |
 
-The Qt and Open CASCADE libraries are shipped as separate DLLs in the build folder, so they can be
+The Qt and Open CASCADE libraries are shipped as separate libraries in the build folder, so they can be
 replaced with compatible versions, as the LGPL allows.
 
-The Windows build is compiled with Nuitka (https://nuitka.net, Apache-2.0); its runtime parts are
+The Windows and Linux builds are compiled with Nuitka (https://nuitka.net, Apache-2.0); its runtime parts are
 covered by Nuitka's license exception for compiled programs.

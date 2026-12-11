@@ -13,7 +13,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QLabel, QVBoxLayout, QWidget
 
 from basicam import usb_power
-from basicam.machine import GrblController, parse_grbl_status
+from basicam.machine import open_controller, parse_grbl_status
 from basicam.port_recovery import PROBE_TIMEOUT_S, ReconnectSchedule, ReopenTracker, looks_like_boot_banner
 
 AUTO_RECONNECT_KEY = "machine/auto_reconnect"
@@ -90,7 +90,7 @@ class ConnectionKeeperMixin:
 
     # ---- controller construction (tests replace this)
     def _make_controller(self, port: str, baudrate: int, reset_on_open: bool = True):
-        return GrblController(str(port), int(baudrate), reset_on_open=reset_on_open)
+        return open_controller(str(port), int(baudrate), reset_on_open)
 
     # ---- the port dropped
     def _connection_lost(self, port: str, baud: str, kept: dict) -> None:

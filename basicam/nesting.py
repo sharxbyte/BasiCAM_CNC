@@ -17,6 +17,8 @@ from shapely import affinity
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
+from basicam import accel
+
 
 @dataclass
 class NestItem:
@@ -102,27 +104,54 @@ def nest(items: list[NestItem], settings: NestSettings) -> NestResult:
     sheets: list[list[Polygon]] = []
     half = settings.spacing / 2.0
 
+    def rings(polygon) -> list:
+        return [list(ring.coords)[:-1] for ring in (polygon.exterior, *polygon.interiors)]
+
+    def try_sheet_rust(placed: list[Polygon], item: NestItem):
+        """The same candidate places and the same choice; the overlap tests run in Rust."""
+        turned, best = [], None
+        for angle in _angles(item, settings):
+            shape = affinity.rotate(item.footprint, angle, origin="centroid") if angle else item.footprint
+            minx, miny, _maxx, _maxy = shape.bounds
+            shape0 = affinity.translate(shape, -minx, -miny)
+            turned.append((angle, minx, miny, shape0, rings(shape0.buffer(half, join_style=2))))
+        xs, ys = _candidates(placed)
+        room = usable.buffer(half + 1e-9, join_style=2).bounds
+        grown = [rings(p.buffer(half, join_style=2)) for p in placed]
+        found = accel.rs.nest_position([t[4] for t in turned], grown, room, xs, ys)
+        if found is not None:
+            index, x, y = found
+            angle, minx, miny, shape0, _rings = turned[index]
+            best = ((y, x), angle, x - minx, y - miny, affinity.translate(shape0, x, y))
+        return best
+
+    def _candidates(placed: list[Polygon]) -> tuple[list[float], list[float]]:
+        xs = {usable.bounds[0]} | {p.bounds[2] + settings.spacing for p in placed}
+        ys = {usable.bounds[1]} | {p.bounds[3] + settings.spacing for p in placed}
+        for p in placed:  # against other parts' corners (lets L shapes interlock)
+            for vx, vy in list(p.exterior.coords)[:-1]:
+                xs.add(vx + settings.spacing)
+                ys.add(vy + settings.spacing)
+        for p in placed:  # inside other parts' holes
+            for interior in getattr(p, "interiors", []):
+                hx, hy, _hx1, _hy1 = Polygon(interior).bounds
+                xs.add(hx + settings.spacing)
+                ys.add(hy + settings.spacing)
+        return sorted(xs), sorted(ys)
+
     def try_sheet(placed: list[Polygon], item: NestItem):
+        if accel.HAS_RUST_GEOM2D:
+            return try_sheet_rust(placed, item)
         best = None
+        xs, ys = _candidates(placed)
         for angle in _angles(item, settings):
             shape = affinity.rotate(item.footprint, angle, origin="centroid") if angle else item.footprint
             minx, miny, _maxx, _maxy = shape.bounds
             shape0 = affinity.translate(shape, -minx, -miny)  # bottom-left at (0, 0)
             grown = shape0.buffer(half, join_style=2)
-            xs = {usable.bounds[0]} | {p.bounds[2] + settings.spacing for p in placed}
-            ys = {usable.bounds[1]} | {p.bounds[3] + settings.spacing for p in placed}
-            for p in placed:  # against other parts' corners (lets L shapes interlock)
-                for vx, vy in list(p.exterior.coords)[:-1]:
-                    xs.add(vx + settings.spacing)
-                    ys.add(vy + settings.spacing)
-            for p in placed:  # inside other parts' holes
-                for interior in getattr(p, "interiors", []):
-                    hx, hy, _hx1, _hy1 = Polygon(interior).bounds
-                    xs.add(hx + settings.spacing)
-                    ys.add(hy + settings.spacing)
             others = unary_union([p.buffer(half, join_style=2) for p in placed]) if placed else None
-            for y in sorted(ys):
-                for x in sorted(xs):
+            for y in ys:
+                for x in xs:
                     candidate = affinity.translate(grown, x, y)
                     if not usable.buffer(half + 1e-9, join_style=2).contains(candidate):
                         continue

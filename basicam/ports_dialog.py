@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from basicam.ui_tips import gate
 from basicam.machine_profiles import BAUD_RATES
 from basicam.window_fit import make_working_window
 
@@ -133,7 +134,7 @@ class PortsDialog(QDialog):
         has = bool(self.selected_device())
         for button, callback in ((self.test_button, self.test_callback), (self.connect_button, self.connect_callback),
                                  (self.use_button, self.use_callback)):
-            button.setEnabled(has and callback is not None)
+            gate(button, has and callback is not None, "Select a port first." if callback is not None else "Not available here.")
 
     def _test(self) -> None:
         if self.test_callback is not None and self.selected_device():

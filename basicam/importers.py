@@ -9,6 +9,7 @@ import pyvista as pv
 import trimesh
 
 
+from basicam import accel
 from basicam.mesh_solid import MESH_TOLERANCE_MM, mesh_to_solid
 
 SUPPORTED_SUFFIXES = {".sldprt", ".step", ".stp", ".igs", ".iges", ".stl", ".dxf", ".dwg"}
@@ -73,9 +74,7 @@ def load_part_geometry(path: str | Path, millimeters_per_unit: float, report=_qu
 
     report("Reading the file", 0.0)
     if suffix == ".stl":
-        imported = trimesh.load(source, force="mesh")
-        if isinstance(imported, trimesh.Scene):
-            imported = imported.dump(concatenate=True)
+        imported = _load_stl(source)
         if not isinstance(imported, trimesh.Trimesh) or imported.is_empty:
             raise ValueError("The STL file does not contain a triangle mesh.")
         faces = np.column_stack(
@@ -118,6 +117,13 @@ def load_part_geometry(path: str | Path, millimeters_per_unit: float, report=_qu
     return ImportedGeometry(
         part, brep_shape, solid_shape, edge_mesh, solid_conversion_message, native_brep, unsupported
     )
+
+
+def _load_stl(source: Path):
+    if accel.HAS_RUST_MESH:
+        return trimesh.Trimesh(*accel.rs.load_stl(str(source)), process=False)
+    imported = trimesh.load(source, force="mesh")
+    return imported.dump(concatenate=True) if isinstance(imported, trimesh.Scene) else imported
 
 
 def _read_dwg(path: Path):
@@ -324,6 +330,9 @@ def group_planar_facets(mesh: trimesh.Trimesh, angle_deg: float = 1.0, report=la
     labels = np.full(count, -1, dtype=np.int64)
     if count == 0:
         return labels
+    if accel.HAS_RUST_MESH:
+        return accel.rs.group_facets(np.ascontiguousarray(mesh.faces, dtype=np.int64),
+                                     np.ascontiguousarray(mesh.face_normals, dtype=np.float64), float(angle_deg))
     normals = np.asarray(mesh.face_normals, dtype=float)
     limit = float(np.cos(np.radians(angle_deg)))
     pairs = np.asarray(mesh.face_adjacency, dtype=np.int64).reshape(-1, 2)

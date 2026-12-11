@@ -1,7 +1,7 @@
 """Machine preset library (v11 Block 6): Brand -> Model -> Version -> upgrade packages. No Qt here.
 
 A preset pre-fills a machine profile: work area, feeds, spindle range, controller, holder, auxiliaries and the
-start and end of its G-code. The machines themselves are listed in ``machine_preset_data``. ``check`` names the
+start and end of its G-code. The machines themselves are listed in ``data/machine_presets.json``. ``check`` names the
 values that are typical figures rather than published ones (the window marks them), ``enter`` the ones only the
 owner can know (the window asks for them). Homing and the soft limit wizard measure the real machine, and
 measured limits always win over a preset.
@@ -12,20 +12,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from basicam.data import DataError, check, is_texts, load
+
 BOARDS = "Controller Boards (Generic / DIY)"
 EXPORT = "Export only (LinuxCNC style)"
 EXPORT_BEAM = "Export only (industrial laser / waterjet / EDM)"
 
-DIALECTS = {"grbl": "GRBL / FluidNC", "linuxcnc": "LinuxCNC / PathPilot", "mach3": "Mach3 / Mach4 / Masso", "haas": "Haas / Fanuc"}
-_MODAL = ["G17", "G40", "G49", "G80", "G90", "G94"]
-_LIFT = ["M5", "M9", "G0 Z10.0", "M30"]
-POSTS: dict[str, dict] = {
-    "grbl": {"dialect": "grbl", "header": ["G90", "G94"], "footer": list(_LIFT)},
-    "grbl_laser": {"dialect": "grbl", "header": ["G90", "G94"], "footer": ["M5", "M9", "M30"]},
-    "linuxcnc": {"dialect": "linuxcnc", "header": list(_MODAL), "footer": list(_LIFT)},
-    "mach3": {"dialect": "mach3", "header": list(_MODAL), "footer": list(_LIFT)},
-    "haas": {"dialect": "haas", "header": list(_MODAL), "footer": ["M5", "M9", "G53 G0 Z0", "M30"]},
-}
+
+def _read_posts() -> tuple[dict[str, str], dict[str, dict]]:
+    """``data/posts.json``, checked: the controller dialects and each post's program start and end."""
+    data = load("posts.json")
+    dialects = check("posts.json: dialects", data["dialects"], {k: lambda v: isinstance(v, str) for k in data["dialects"]})
+    lines = lambda v: is_texts(v) and bool(v)  # noqa: E731
+    for name, post in data["posts"].items():
+        check(f"posts.json: {name}", post, {"dialect": lambda v: v in dialects, "header": lines, "footer": lines},
+              required=("dialect", "header", "footer"))
+        if "M30" not in post["footer"] or "M5" not in post["footer"]:
+            raise DataError(f"posts.json: {name}: the footer must stop the spindle (M5) and end the program (M30)")
+    return dialects, data["posts"]
+
+
+DIALECTS, POSTS = _read_posts()
 VALUE_LABELS = {"travel": "Work area", "feed": "Max feed", "rapid": "Rapid rate", "rpm": "Spindle speed"}
 
 

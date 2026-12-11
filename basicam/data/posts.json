@@ -1,0 +1,11 @@
+{
+ "schema": 1,
+ "dialects": {"grbl": "GRBL / FluidNC", "linuxcnc": "LinuxCNC / PathPilot", "mach3": "Mach3 / Mach4 / Masso", "haas": "Haas / Fanuc"},
+ "posts": {
+  "grbl": {"dialect": "grbl", "header": ["G90", "G94"], "footer": ["M5", "M9", "G0 Z10.0", "M30"]},
+  "grbl_laser": {"dialect": "grbl", "header": ["G90", "G94"], "footer": ["M5", "M9", "M30"]},
+  "linuxcnc": {"dialect": "linuxcnc", "header": ["G17", "G40", "G49", "G80", "G90", "G94"], "footer": ["M5", "M9", "G0 Z10.0", "M30"]},
+  "mach3": {"dialect": "mach3", "header": ["G17", "G40", "G49", "G80", "G90", "G94"], "footer": ["M5", "M9", "G0 Z10.0", "M30"]},
+  "haas": {"dialect": "haas", "header": ["G17", "G40", "G49", "G80", "G90", "G94"], "footer": ["M5", "M9", "G53 G0 Z0", "M30"]}
+ }
+}

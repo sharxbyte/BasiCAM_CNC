@@ -26,6 +26,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from basicam.ui_tips import gate
+
+
 STEPS_MM = (0.01, 0.1, 1.0, 10.0, 100.0)
 STEPS_IN = (0.001, 0.01, 0.1, 1.0)
 STEPS_DEG = (0.1, 1.0, 5.0, 15.0, 45.0, 90.0)
@@ -388,11 +391,10 @@ class JogPad(QWidget):
         axes = str(axes or "").upper()
         for key, button in self.buttons.items():
             ok = allowed and all(a in axes for a in self.arrow_moves[key])
-            button.setEnabled(ok)
-            button.setToolTip("" if ok or not reason else reason)
+            gate(button, ok, reason or "This machine does not have this axis.")
         self._goto_base = {self.zero_button: bool(allowed), self.z_home_button: bool(allowed and "Z" in axes)}
-        self.zero_button.setEnabled(allowed)
-        self.z_home_button.setEnabled(allowed and "Z" in axes)
+        gate(self.zero_button, bool(allowed), reason)
+        gate(self.z_home_button, bool(allowed and "Z" in axes), reason or "This machine does not have this axis.")
         # v9 Block 4: the last jog's refusal / note stays until the next jog (this runs on every status poll)
         text = reason if not allowed else getattr(self, "_note", "")
         self.reason.setText(text)
@@ -408,9 +410,8 @@ class JogPad(QWidget):
         """X/Y ⌂ and Z ⌂ move to absolute positions: they need a verified position (v9 Block 4)."""
         base = getattr(self, "_goto_base", {})
         for button in (self.zero_button, self.z_home_button):
-            button.setEnabled(base.get(button, True) and allowed)
-            if not allowed and reason:
-                button.setToolTip(reason)
+            if base.get(button, True):  # otherwise set_enabled_state already said why
+                gate(button, allowed, reason)
 
     def set_position(self, text: str) -> None:
         self._position = text

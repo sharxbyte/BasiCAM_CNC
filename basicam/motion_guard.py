@@ -21,11 +21,13 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Iterable, Sequence
 
+from basicam import accel
 from basicam.cam_features import WCS_CODES, GrblModalState
-from basicam.machine_profiles import AXES, MachineProfile, tool_stick_out
+from basicam.machine_model import AXES, MachineProfile, tool_stick_out
 
 ENVELOPE_CLEARANCE_MM = 5.0
 INCH_MM = 25.4
+SCREEN_FROM_LINES = 50  # shorter programs (jogs, console lines) are checked sooner than they are handed over
 
 Vec = tuple[float, float, float]
 
@@ -429,9 +431,15 @@ def check_program(
     new tool and holder for every later move (Block 11)."""
     state = start_state or GuardState()
     obstacles = list(obstacles)
+    lines = list(lines)
+    if accel.HAS_RUST_MOTION and len(lines) >= SCREEN_FROM_LINES:
+        found = _screened_program(machine, tool, lines, state, obstacles, release_allowed, stop_after,
+                                  tools_by_number or {}, tools_by_name or {})
+        if found is not None:
+            return found
     violations: list[Violation] = []
     for number, raw in enumerate(lines, start=1):
-        change = re.search(r"T(\d+)\s*M0?6", raw.upper())
+        change = re.search(r"\bT(\d+)\s*M0?6\b", raw.upper())
         if change and tools_by_number:
             tool = tools_by_number.get(int(change.group(1)), tool)
         named = re.search(r"Change tool:\s*([^)]+)\)", raw)
@@ -448,6 +456,51 @@ def check_program(
             prev = point
         if len(violations) >= stop_after:
             break
+    return violations
+
+
+def _screened_program(machine, tool, lines, state: GuardState, obstacles, release_allowed, stop_after,
+                      tools_by_number, tools_by_name) -> list[Violation] | None:
+    """check_program with the Rust screen: it finds the moves that break a rule, and check_move judges and words
+    exactly those. None: the program needs the Python reader."""
+    tools = [tool]
+    number_index, name_index = {}, {}
+    for source, index in ((tools_by_number, number_index), (tools_by_name, name_index)):
+        for key, other in source.items():
+            index[key] = len(tools)
+            tools.append(other)
+    envelopes, axes = [], None
+    for each in tools:
+        env = ToolEnvelope.from_tool(each)
+        envelopes.append((env.radius, env.below_tip, env.height, env.cutting_length,
+                          float(machine.z_min_for(each)) if machine is not None else 0.0))
+    solids = [(tuple(map(float, o.min_xyz)), tuple(map(float, o.max_xyz)), o.kind not in ("keepout", "fixture"))
+              for o in obstacles]
+    if machine is not None:
+        solids += [(tuple(map(float, z.min_xyz)), tuple(map(float, z.max_xyz)), False) for z in machine.keep_out_zones]
+        axes = []
+        for axis in AXES:
+            lo, hi = machine.hard_bounds(axis)
+            limit = machine.soft_limits.get(axis)
+            axes.append((float(lo), float(hi), float(limit.margin_min if limit else 0.0), float(limit.margin_max if limit else 0.0),
+                         bool(limit and limit.released_min and release_allowed), bool(limit and limit.released_max and release_allowed)))
+    modal = state.modal
+    motion = int(modal.motion[1:]) if modal.motion in ("G0", "G1", "G2", "G3") else 0
+    offsets = [(float(code[1:]), tuple(map(float, at))) for code, at in state.work_offsets.items()]
+    moves = accel.rs.screen_program(
+        lines, envelopes, 0, {int(k): v for k, v in number_index.items()}, name_index, axes, solids,
+        tuple(map(float, state.position)), offsets,
+        (motion, modal.distance == "G91", modal.units == "G20", float(modal.wcs[1:])), int(stop_after))
+    if moves is None:
+        return None
+    violations: list[Violation] = []
+    last = None
+    for line, start, end, motion, index in moves:
+        if line != last and len(violations) >= stop_after:
+            break
+        last = line
+        violations.extend(check_move(machine, tools[index], start, end, replace(modal, motion=f"G{motion}"),
+                                     obstacles=obstacles, release_allowed=release_allowed, line=line))
     return violations
 
 
