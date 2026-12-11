@@ -85,18 +85,38 @@ def _qt_family(face: FontFace) -> str:
     return face.family
 
 
+def _qt_font(face: FontFace):
+    """The font at ``EM_PIXELS``. Qt 6.12 can answer a first request with another installed font and then keeps
+    that answer for the same request; asking once without the style name finds the right one."""
+    from PySide6.QtGui import QFont, QRawFont
+
+    family = _qt_family(face)
+
+    def make(style: str):
+        font = QFont(family)
+        if style:
+            font.setStyleName(style)
+        font.setWeight(QFont.Weight(max(1, min(1000, int(face.weight)))))
+        font.setItalic(bool(face.italic))
+        font.setPixelSize(EM_PIXELS)
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        font.setStyleStrategy(QFont.StyleStrategy.ForceOutline)
+        return font
+
+    font = make(face.style)
+    if face.style and QRawFont.fromFont(font).familyName() != family:
+        plain = make("")
+        if QRawFont.fromFont(plain).familyName() == family:
+            again = make(face.style)
+            return again if QRawFont.fromFont(again).familyName() == family else plain
+    return font
+
+
 def outline_qt(face: FontFace, line: str, letter_spacing: float, tolerance: float):
     """(rings, width, cap height) in em, as Qt sets the line (any script, missing letters from other fonts)."""
-    from PySide6.QtGui import QFont, QFontMetricsF, QPainterPath
+    from PySide6.QtGui import QFontMetricsF, QPainterPath
 
-    font = QFont(_qt_family(face))
-    if face.style:
-        font.setStyleName(face.style)
-    font.setWeight(QFont.Weight(max(1, min(1000, int(face.weight)))))
-    font.setItalic(bool(face.italic))
-    font.setPixelSize(EM_PIXELS)
-    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-    font.setStyleStrategy(QFont.StyleStrategy.ForceOutline)
+    font = _qt_font(face)
     if letter_spacing:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing * EM_PIXELS)
     path = QPainterPath()
@@ -173,7 +193,9 @@ def filled(rings) -> list[Polygon]:
 
 def _strokes_of(rings) -> list[list[tuple[float, float]]]:
     """Single-line fonts run along each stroke and back: every piece once."""
-    merged = linemerge(unary_union([LineString(np.vstack((r, r[:1]))) for r in rings if len(r) > 1]))
+    merged = unary_union([LineString(np.vstack((r, r[:1]))) for r in rings if len(r) > 1])
+    if isinstance(merged, MultiLineString):  # linemerge refuses one single line (the letter "I")
+        merged = linemerge(merged)
     return [list(g.coords) for g in (merged.geoms if isinstance(merged, MultiLineString) else [merged]) if g.length > 0.0]
 
 

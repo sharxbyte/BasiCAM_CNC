@@ -24,7 +24,7 @@ setup offers to start again as administrator and installs for every user. Remove
 Without questions:
 
 ```powershell
-.\BasiCAM-CNC-1.8.0-windows-x64-setup.exe /VERYSILENT /LANG=de /DIR="D:\BasiCAM CNC" /COMPONENTS="program,engine,engine\rust" /TASKS="desktopicon"
+.\BasiCAM-CNC-1.8.1-windows-x64-setup.exe /VERYSILENT /LANG=de /DIR="D:\BasiCAM CNC" /COMPONENTS="program,engine,engine\rust" /TASKS="desktopicon"
 ```
 
 `/LANG` is `en_US`, `en_GB`, `de`, `es`, `fr`, `it`, `pt_BR` or `ja`; use `engine\standard` for the standard edition. `/ALLUSERS`
@@ -33,15 +33,15 @@ installs for every user.
 ## Linux
 
 ```bash
-chmod +x BasiCAM-CNC-1.8.0-linux-x64.run
-./BasiCAM-CNC-1.8.0-linux-x64.run
+chmod +x BasiCAM-CNC-1.8.1-linux-x64.run
+./BasiCAM-CNC-1.8.1-linux-x64.run
 ```
 
 Questions appear in windows (zenity), in the terminal (whiptail) or as plain text, whichever is there. Run it with `sudo` to install
 for every user in `/opt/basicam-cnc`. Without questions:
 
 ```bash
-./BasiCAM-CNC-1.8.0-linux-x64.run --yes --lang de-DE --dir ~/apps/basicam-cnc --edition rust
+./BasiCAM-CNC-1.8.1-linux-x64.run --yes --lang de-DE --dir ~/apps/basicam-cnc --edition rust
 ```
 
 `--help` lists every option. `uninstall.sh` in the install folder removes the program; files you added there, your settings and your

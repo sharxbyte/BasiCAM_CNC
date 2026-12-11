@@ -52,6 +52,7 @@ ER_SYSTEMS.update({
     "ISO20": (0.5, 10.0, 1.0, 28.0, 35.0),  # ER16 chucks
     "BT30": (1.0, 20.0, 1.0, 50.0, 60.0),  # ER20 / ER32 chucks
     "CAT40": (1.0, 20.0, 1.0, 63.0, 70.0),  # ER32 chucks
+    "BT40": (1.0, 20.0, 1.0, 63.0, 70.0),  # ER32 chucks
 })
 # split router collets: label -> (shank mm, nut diameter, nut length)
 SPLIT_COLLETS = {

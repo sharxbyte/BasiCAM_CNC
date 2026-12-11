@@ -177,10 +177,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 packaging/build_packages.py source
+      - run: python3 packaging/make_machine_library.py
       - uses: actions/upload-artifact@v4
         with:
           name: installer-source
-          path: dist/release/*-source.zip
+          path: |
+            dist/release/*-source.zip
+            dist/release/BasiCAM-CNC-machine-library-*.json
           if-no-files-found: error
 
   sign:

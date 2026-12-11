@@ -29,7 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from basicam.machine_presets import apply_dialect
+from basicam.gcode_export import export_program, gcode_filter
+from basicam.gcode_formats import FormatError
 from basicam.cam_features import GrblModalState
 from basicam.motion_guard import GuardState, interpret_line
 from basicam.window_fit import make_working_window
@@ -467,7 +468,7 @@ class AdvancedEditorWindow(QDialog):
         remember(getattr(self.host, "settings", None), "program", path)
 
     def open_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap *.ngc);;All files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap *.ngc *.cnc *.mpf *.eia);;All files (*.*)")
         self._remember_dir(path)
         if not path:
             return
@@ -485,19 +486,24 @@ class AdvancedEditorWindow(QDialog):
         self.check_program("Generated")
         self.update_lock()
 
-    def _dialect(self) -> str:
-        post = getattr(getattr(self.host, "current_machine", None), "post", None) or {}
-        return str(post.get("dialect", "grbl"))
+    def _write(self, path: str, program: str) -> bool:
+        """Save ``program`` in the format of the machine; says why when its control cannot run it."""
+        try:
+            text = export_program(program, getattr(self.host, "current_machine", None), Path(path).stem)
+        except FormatError as error:
+            QMessageBox.critical(self, "G-code is not saved", str(error))
+            return False
+        Path(path).write_text(text, encoding="utf-8")
+        return True
 
     def save_file(self) -> None:
         violations = self.check_program("Save")
         if violations:
             QMessageBox.warning(self, "Motion guard", "The program has motion-guard violations and cannot run until fixed:\n\n"
                                 + "\n".join(v.text() for v in violations[:8]))
-        path, _ = QFileDialog.getSaveFileName(self, "Save G-code", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save G-code", self._start_dir(), gcode_filter(getattr(self.host, "current_machine", None)))
         self._remember_dir(path)
-        if path:
-            Path(path).write_text(apply_dialect(self.program_text(), self._dialect()), encoding="utf-8")
+        if path and self._write(path, self.program_text()):
             self._saved_text = self.program_text()
             self.host.terminal_core.log("info", f"Saved program to {path}")
 
@@ -565,14 +571,15 @@ class AdvancedEditorWindow(QDialog):
         info = program.info(start)
         if info is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export highlighted section", self._start_dir(), "G-code (*.nc *.gcode *.tap);;All files (*.*)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export highlighted section", self._start_dir(), gcode_filter(getattr(self.host, "current_machine", None)))
         self._remember_dir(path)
         if not path:
             return
         before = program.info(start - 1) if start > 1 else info
         header = ["; ---- exported section ----", before.modal.units, "G90", before.modal.wcs]
         body = self.program_text().splitlines()[start - 1 : end]
-        Path(path).write_text(apply_dialect("\n".join(header + body) + "\n", self._dialect()), encoding="utf-8")
+        if not self._write(path, "\n".join(header + body) + "\n"):
+            return
         sheet = self.host.show_section_setup_sheet(program, start, end)
         Path(path).with_suffix(".setup.md").write_text(sheet, encoding="utf-8")
         self.host.terminal_core.log("info", f"Exported lines {start}-{end} to {path} with its setup sheet.")

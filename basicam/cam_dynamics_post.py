@@ -542,13 +542,9 @@ class PostProcessorCompiler:
     @staticmethod
     def _scale_words(line: str, scale: float, digits: int) -> str:
         """Convert X/Y/Z/F values written in millimetres (header/footer text) to the program units."""
-        import re
+        from basicam.gcode_formats import scale_words
 
-        return re.sub(
-            r"([XYZF])([-+]?\d*\.?\d+)",
-            lambda m: f"{m.group(1)}{float(m.group(2)) * scale:.{digits}f}",
-            line,
-        )
+        return scale_words(line, scale, digits)
 
     def compile_segments(
         self,
@@ -567,7 +563,7 @@ class PostProcessorCompiler:
         scale = 1.0 / 25.4 if inches else 1.0
         digits = 5 if inches else 4
         lines: list[str] = []
-        lines.append(f"; Post-processor: {self.spec.name} ({self.spec.controller})")
+        lines.append(f"; Post-processor: {self.spec.name}" + (f" ({self.spec.controller})" if self.spec.controller else ""))
         lines.append(units_code)
         lines.append("G90")
         lines.append(work_offset if work_offset in ("G54", "G55", "G56", "G57", "G58", "G59") else "G54")

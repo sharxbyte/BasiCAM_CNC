@@ -92,7 +92,7 @@ def build_contours(features: list) -> SketchContours:
     # open chains: linework not on any face boundary
     used = unary_union([f.boundary for f in faces]) if faces else None
     rest = noded if used is None else noded.difference(used.buffer(1e-7))
-    merged = linemerge(rest) if not rest.is_empty else rest
+    merged = linemerge(rest) if isinstance(rest, MultiLineString) else rest  # it refuses one single line
     if not merged.is_empty:
         geoms = list(merged.geoms) if isinstance(merged, MultiLineString) else [merged]
         result.chains = [g for g in geoms if isinstance(g, LineString) and g.length > 1e-6]

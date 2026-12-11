@@ -23,7 +23,7 @@ class ToolHoldingEditor(QGroupBox):
         self.system = QComboBox()
         for system in th.SYSTEMS:
             label = {"Split": "Split router collets", "R8": "R8 collets", "ISO20": "ISO20 (ER16)", "BT30": "BT30 (ER)",
-                     "CAT40": "CAT40 (ER)"}.get(system, system)
+                     "CAT40": "CAT40 (ER)", "BT40": "BT40 (ER)"}.get(system, system)
             label = label.replace("Chuck ", "Drill chuck ") + (" mm" if system.startswith("Chuck") else "")
             self.system.addItem(label, system)
         self.system.setToolTip("How tools are held in the spindle: an ER collet size, split router collets, "

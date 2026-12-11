@@ -116,7 +116,8 @@ from basicam.sketch_interaction import (
     tangent_arc_points,
 )
 from basicam.localization import source_text, tr
-from basicam.machine_presets import POSTS, apply_dialect
+from basicam.gcode_export import export_program, gcode_filter
+from basicam.gcode_formats import DIALECTS, FormatError, FORMATS, lathe_lines, program_lines
 from basicam.virtual_machine import view_point
 from basicam.virtual_machine_ui import VirtualMachineMixin
 from basicam.part_materials_dialog import make_searchable, PartMaterialsDialog, SharedMaterialDialog, StockDialog
@@ -1020,19 +1021,9 @@ class CamWorkspaceTabsMixin:
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
-        self.post_combo = QComboBox()
-        self.post_combo.addItems([
-            "Generic GRBL / 3-Axis (grbl)",
-            "LinuxCNC (linuxcnc)",
-            "Mach3 (mach3)",
-            "Fanuc (fanuc)",
-        ])
-        layout.addWidget(QLabel("Post-Processor Dialect"))
-        layout.addWidget(self.post_combo)
-
-        apply_post_btn = QPushButton("Set Post-Processor")
-        apply_post_btn.clicked.connect(self._on_set_post_clicked)
-        layout.addWidget(apply_post_btn)
+        self.post_label = QLabel("The G-code format is the machine's own (Settings > Machines).")
+        self.post_label.setWordWrap(True)
+        layout.addWidget(self.post_label)
 
         step_row = QHBoxLayout()
         prev_btn = QPushButton("Step -1")
@@ -1545,13 +1536,6 @@ class CamWorkspaceTabsMixin:
             lines.append(f"- Validator diagnostics: {len(issues)}")
             lines.extend(f"  [{i.severity.upper()}] {i.code}: {i.message}" for i in issues)
         self.safety_log.setPlainText("\n".join(lines))
-
-    def _on_set_post_clicked(self) -> None:
-        label = self.post_combo.currentText()
-        ctrl = label.split("(")[-1].rstrip(")").strip()
-        self.post_compiler.spec.name = label
-        self.post_compiler.spec.controller = ctrl
-        self.sim_status.setPlainText(f"Active post-processor: {label}")
 
     def _on_step_sim(self, delta: int) -> None:
         if not self.toolpath_player.segments:
@@ -3439,6 +3423,22 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
             return tp.finish_turn(profile, nose_radius(tool) if tool is not None else 0.4, feed, rpm, meta)
         return []
 
+    def _lathe_station_lines(self, tools):
+        """For controls that call every tool with its offset (T101): the station of each tool in the tool table, or its
+        place in the job on a lathe without a turret, where it is changed by hand."""
+        changer, table = self._tool_changer_and_table()
+        order = [t for t in dict.fromkeys(tools) if t]
+
+        def lines(tool: str, first: bool) -> list[str]:
+            number = table.number_of(tool)
+            if changer.automatic and number is None:
+                raise ValueError(f"{tool} is not in the turret. Load it in the tool table first.")
+            away = [] if first else ["M5", "G53 G0 X0", "G53 G0 Z0"]
+            by_hand = [] if first or changer.automatic else [f"M0 (Change tool: {tool})"]
+            return [*away, *by_hand, f"T{number or order.index(tool) + 1} M6"]
+
+        return lines
+
     def _lathe_program(self, segments, ops) -> str:
         from basicam import turning as tp
 
@@ -3453,8 +3453,12 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
                 threads.append({"pitch": float(params.get("pitch", 1.5)), "z_end": float(params.get("z_end", z_zero - 20.0)),
                                 "depth": float(params.get("depth", 0.92)), "first_cut": float(params.get("first_cut", 0.1))})
         css = max((float((getattr(op, "lathe", {}) or {}).get("css_m_min", 0.0)) for op in ops), default=0.0)
+        style = FORMATS.get(str((machine.post or {}).get("dialect") or "grbl"))
+        header, footer = lathe_lines(machine.post)
         return tp.compile_lathe(
-            segments, diameter_mode=bool(machine.diameter_mode), z_zero=z_zero, css_m_min=css,
+            segments, header=header, footer=footer, name=self._post_name(),
+            tool_lines=self._lathe_station_lines([op.tool for op in ops]) if style is not None and (style.lathe or {}).get("tool") else None,
+            diameter_mode=bool(machine.diameter_mode), z_zero=z_zero, css_m_min=css,
             max_rpm=float(device.max_rpm if device is not None else machine.spindle_max_rpm),
             controller_threading=self._lathe_threading(), manual_speed=device is not None and device.speed_control == "manual",
             threads=threads, controller=machine.controller,
@@ -14285,9 +14289,10 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
             recommended_rpm=rec.rpm,
         )
 
-    def _post_dialect(self) -> str:
-        machine = getattr(self, "current_machine", None)
-        return str((getattr(machine, "post", None) or {}).get("dialect", "grbl"))
+    def _post_name(self) -> str:
+        """The name of the machine's G-code format, for the program and the setup sheet."""
+        key = str((getattr(getattr(self, "current_machine", None), "post", None) or {}).get("dialect") or "grbl")
+        return DIALECTS.get(key, f"{key} (not installed)")
 
     def export_gcode(self, single_op_ref: tuple[int, int] | None = None) -> None:
         if isinstance(single_op_ref, bool):  # QAction.triggered(bool)
@@ -14300,12 +14305,17 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
             self,
             "Export G-code",
             start_dir(self.settings, "gcode"),
-            "G-code (*.nc *.gcode *.tap);;All files (*.*)",
+            gcode_filter(self.current_machine),
         )
         remember_dir(self.settings, "gcode", path)
         if not path:
             return
-        Path(path).write_text(apply_dialect(gcode_text, self._post_dialect()), encoding="utf-8")
+        try:
+            text = export_program(gcode_text, self.current_machine, Path(path).stem)
+        except FormatError as error:
+            self._critical_box(self, "G-code is not exported", str(error))
+            return
+        Path(path).write_text(text, encoding="utf-8")
         self.statusBar().showMessage(f"Exported G-code to {Path(path).name}", 5000)
     def recognize_dynamic_features(self):
         part_meshes = list(getattr(self, "part_meshes", []))
@@ -14576,9 +14586,10 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
             indexed = bool(getattr(self.current_machine, "indexed_holders", False)) if self.current_machine else None
             return tool_change_block(changer, table, tool_name, safe_z, inches, indexed=indexed)
 
-        post = {**POSTS["grbl"], **(getattr(self.current_machine, "post", None) or {})}  # v11 Block 6
-        self.post_compiler.spec.program_header = list(post["header"])
-        self.post_compiler.spec.program_footer = list(post["footer"])
+        post = getattr(self.current_machine, "post", None)
+        spec, offset = self.post_compiler.spec, str(getattr(setup, "work_offset", "G54"))
+        spec.name, spec.controller = self._post_name(), ""
+        spec.program_header, spec.program_footer = program_lines(post, offset, str(settings.units_mode))
         program = self.post_compiler.compile_segments(
             all_segments,
             units_code=str(settings.units_mode),
@@ -14622,7 +14633,7 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
             stock_dimensions=self._stock_dims_mm(),
             setups=list(getattr(self, "setups", [])),
             dynamics=self.toolpath_dynamics,
-            post_name=self.post_compiler.spec.name,
+            post_name=self._post_name(),
         )
         return write_setup_sheet_files(summary, out_dir)
     def apply_inventory_tool(self, index: int):
@@ -14682,7 +14693,7 @@ class BasiCAMWindow(GuidanceMixin, TextToolMixin, VirtualMachineMixin, SpindleLo
         return export_cam_package(
             out_dir=out_dir,
             job_name=getattr(self, "job_name", "Untitled job"),
-            gcode_text=apply_dialect(gcode_text, self._post_dialect()),
+            gcode_text=export_program(gcode_text, self.current_machine, getattr(self, "job_name", "")),
             setup_sheet_md=md_text,
             setup_sheet_json=json_data,
             collision_report=collision_report,
@@ -17979,7 +17990,12 @@ def main() -> int:
     from basicam import localization
 
     localization.activate(app, QSettings("BasiCAM", "BasiCAM CNC"))
+    from basicam import machine_library
+
+    skipped = machine_library.reload()  # the user's machines and G-code formats (v13)
     window = BasiCAMWindow()
+    for problem in skipped:
+        window.terminal_core.log("warning", problem)
     window.show_main_window()
     QTimer.singleShot(0, window.run_first_run_if_needed)  # v10 Block 11: the first-run wizard, once
     return app.exec()

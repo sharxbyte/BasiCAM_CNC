@@ -55,7 +55,6 @@ TIPS_BY_ATTR: dict[str, str] = {
     "depth": "Final depth of the operation below the top of stock.",
     "direction": "Climb or conventional milling direction.",
     "setup_orientation_combo": "Which side of the part faces the spindle in the active setup.",
-    "post_combo": "Post-processor dialect used for G-code export.",
     "sketch_assign_combo": "Sketch to receive a toolpath.",
     "op_assign_combo": "Operation whose toolpath is assigned to the chosen sketch.",
     "fixture_name_combo": "Fixture type to add to the collision model.",

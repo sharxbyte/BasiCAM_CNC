@@ -1,8 +1,10 @@
 """Choosing a machine preset: brand, model, version and upgrade packages (v11 Block 6)."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QScrollArea, QVBoxLayout, QWidget)
+from html import escape
+
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from basicam.ui_tips import gate
 from basicam import machine_presets as mp
@@ -20,6 +22,7 @@ class MachinePresetDialog(QDialog):
         self.machine = machine
         self._edited: set[str] = set()
         self._filling = False
+        self.library_added = False
         outer = QVBoxLayout(self)
         columns = QHBoxLayout()
         outer.addLayout(columns, 1)
@@ -85,7 +88,14 @@ class MachinePresetDialog(QDialog):
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
-        outer.addWidget(self.buttons)
+        self.library_button = QPushButton("Add machine library...")
+        self.library_button.setToolTip("Adds machines and G-code formats from a library file (.json), such as the one on the program's "
+                                       "download page. Nothing is downloaded by itself.")
+        self.library_button.clicked.connect(self._choose_library)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.library_button)
+        bottom.addWidget(self.buttons, 1)
+        outer.addLayout(bottom)
 
         self.boxes: list[QCheckBox] = []
         self.brand.currentTextChanged.connect(self._brand_changed)
@@ -100,6 +110,33 @@ class MachinePresetDialog(QDialog):
         self.select(preset or mp.presets()[0], upgrades)
         if preset is not None:
             self._show_machine_values(preset, upgrades)
+
+    # ---------------------------------------------------------------- libraries
+    def _choose_library(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Add machine library", "", "Machine library (*.json)")
+        if path:
+            self.add_library(path)
+
+    def add_library(self, path: str) -> bool:
+        from basicam import machine_library
+        from basicam.data import DataError
+
+        chosen, ticked = self.preset(), self.upgrades()
+        try:
+            holds = machine_library.add_library(path)
+        except DataError as error:
+            QMessageBox.critical(self, "Machine library not added", str(error))
+            return False
+        self.library_added = True
+        typed = {key: [spin.value() for spin in self.fields[key]] for key in self._edited & set(self.fields)}
+        self.select((chosen and mp.find(chosen.brand, chosen.model, chosen.version)) or mp.presets()[0], ticked)
+        for key, numbers in typed.items():
+            for spin, number in zip(self.fields[key], numbers):
+                spin.setValue(number)
+            self._edited.add(key)
+        self._refresh()
+        QMessageBox.information(self, "Machine library added", f"The library holds {holds}.")
+        return True
 
     # ---------------------------------------------------------------- choosing
     def _fill(self, combo: QComboBox, items: list[str], current: str = "") -> None:
@@ -238,7 +275,9 @@ class MachinePresetDialog(QDialog):
     def _summary(preset, values: dict) -> str:
         from basicam.auxiliaries import AUX_KINDS
 
-        post = mp.POSTS[values["post"]]
+        lathe = str(values["layout"]).startswith("lathe")
+        key = "grbl_laser" if values["process"] == "laser" and values["post"] == "grbl" else values["post"]
+        post, style = mp.post_for(key, lathe), mp.FORMATS[key]
         fitted = [AUX_KINDS.get(kind, kind) for kind in values["aux"]]
         fitted += [text for key, text in (("homing", "Homing switches"), ("probe", "Probe"), ("laser_head", "Laser module")) if values[key]]
         if values["changer"]:
@@ -246,13 +285,14 @@ class MachinePresetDialog(QDialog):
         rows = [("Controller", values["controller"]), ("Tool holder", values["holder"].replace("Split", "Split collet") + (
                 '"' if values["holder"].startswith("Split") else "") if values["holder"] else "Choose it in Tool holding"
                  if values["process"] == "mill" else "None"),
-                ("Fitted", ", ".join(fitted) or "Nothing extra"), ("G-code format", mp.DIALECTS[post["dialect"]]),
+                ("Fitted", ", ".join(fitted) or "Nothing extra"), ("G-code format", style.label), ("Format source", style.source),
                 ("Header", " ".join(post["header"])), ("Footer", " / ".join(post["footer"]))]
         if not values["spindle_controlled"]:
             rows.insert(2, ("Spindle", "Switched on by hand"))
-        if preset.note:
-            rows.append(("Note", preset.note))
-        return "<br>".join(f"<b>{name}:</b> {text}" for name, text in rows)
+        if preset.source:
+            rows.append(("Machine source", preset.source))
+        rows += [("Note", text) for text in (preset.note, style.note) if text]
+        return "<br>".join(f"<b>{name}:</b> {escape(str(text))}" for name, text in rows)
 
     def apply_to(self, machine):
         mp.apply_preset(machine, self.preset(), self.upgrades(), self.entered())

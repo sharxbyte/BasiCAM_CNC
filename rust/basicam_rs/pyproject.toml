@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "basicam-rs"
-version = "1.8.0"
+version = "1.8.1"
 description = "Optional native accelerator for BasiCAM CNC"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.11"

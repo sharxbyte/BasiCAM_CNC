@@ -275,3 +275,7 @@ Light|Hell|Claro|Clair|Chiaro|Claro|ライト
 Font|Schriftart|Tipo de letra|Police|Carattere|Fonte|フォント
 Bold|Fett|Negrita|Gras|Grassetto|Negrito|太字
 Italic|Kursiv|Cursiva|Italique|Corsivo|Itálico|斜体
+Add machine library...|Maschinenbibliothek hinzufügen...|Añadir biblioteca de máquinas...|Ajouter une bibliothèque de machines...|Aggiungi libreria macchine...|Adicionar biblioteca de máquinas...|機械ライブラリを追加...
+Add machine library|Maschinenbibliothek hinzufügen|Añadir biblioteca de máquinas|Ajouter une bibliothèque de machines|Aggiungi libreria macchine|Adicionar biblioteca de máquinas|機械ライブラリを追加
+Machine library added|Maschinenbibliothek hinzugefügt|Biblioteca de máquinas añadida|Bibliothèque de machines ajoutée|Libreria macchine aggiunta|Biblioteca de máquinas adicionada|機械ライブラリを追加しました
+The G-code format is the machine's own (Settings > Machines).|Das G-Code-Format ist das der Maschine (Einstellungen > Maschinen).|El formato de G-code es el de la máquina (Configuración > Máquinas).|Le format G-code est celui de la machine (Paramètres > Machines).|Il formato G-code è quello della macchina (Impostazioni > Macchine).|O formato de G-code é o da máquina (Configurações > Máquinas).|G コードの形式は機械の設定に従います（設定 > 機械）。

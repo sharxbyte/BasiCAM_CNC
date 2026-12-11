@@ -12,27 +12,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from basicam.data import DataError, check, is_texts, load
+from basicam.gcode_formats import DIALECTS, FORMATS, POSTS, post_for
 
 BOARDS = "Controller Boards (Generic / DIY)"
 EXPORT = "Export only (LinuxCNC style)"
 EXPORT_BEAM = "Export only (industrial laser / waterjet / EDM)"
 
 
-def _read_posts() -> tuple[dict[str, str], dict[str, dict]]:
-    """``data/posts.json``, checked: the controller dialects and each post's program start and end."""
-    data = load("posts.json")
-    dialects = check("posts.json: dialects", data["dialects"], {k: lambda v: isinstance(v, str) for k in data["dialects"]})
-    lines = lambda v: is_texts(v) and bool(v)  # noqa: E731
-    for name, post in data["posts"].items():
-        check(f"posts.json: {name}", post, {"dialect": lambda v: v in dialects, "header": lines, "footer": lines},
-              required=("dialect", "header", "footer"))
-        if "M30" not in post["footer"] or "M5" not in post["footer"]:
-            raise DataError(f"posts.json: {name}: the footer must stop the spindle (M5) and end the program (M30)")
-    return dialects, data["posts"]
-
-
-DIALECTS, POSTS = _read_posts()
 VALUE_LABELS = {"travel": "Work area", "feed": "Max feed", "rapid": "Rapid rate", "rpm": "Spindle speed"}
 
 
@@ -75,6 +61,7 @@ class Preset:
     check: tuple[str, ...] = ("feed", "rapid")
     enter: tuple[str, ...] = ()
     note: str = ""
+    source: str = ""  # where the figures come from
 
     @property
     def title(self) -> str:
@@ -82,9 +69,9 @@ class Preset:
 
 
 def presets() -> tuple[Preset, ...]:
-    from basicam.machine_preset_data import PRESETS
+    from basicam import machine_preset_data
 
-    return PRESETS
+    return machine_preset_data.PRESETS  # replaced when a machine library is added
 
 
 # ------------------------------------------------------------------ finding
@@ -193,8 +180,8 @@ def apply_preset(machine, preset: Preset, upgrades=(), entered: dict | None = No
     machine.spindle_reverse = bool(values["reverse"])
     machine.baud = int(values["baud"])
     machine.tool_holding = holding_for(values["holder"])
-    post = POSTS["grbl_laser" if values["process"] == "laser" and values["post"] == "grbl" else values["post"]]
-    machine.post = {"dialect": post["dialect"], "header": list(post["header"]), "footer": list(post["footer"])}
+    laser_post = values["process"] == "laser" and values["post"] == "grbl"
+    machine.post = post_for("grbl_laser" if laser_post else values["post"], lathe=str(values["layout"]).startswith("lathe"))
     old = {o.kind: o for o in machine.aux_outputs}  # commands the owner has set stay
     machine.aux_outputs = [old.get(kind) or AuxOutput(kind) for kind in values["aux"]]
     pockets = int(values["changer"])
@@ -218,24 +205,5 @@ def preset_of(machine) -> tuple[Preset | None, list[str]]:
     return find(data.get("brand", ""), data.get("model", ""), data.get("version", "")), list(data.get("upgrades", []))
 
 
-# ------------------------------------------------------------------ G-code dialects
-def apply_dialect(program: str, dialect: str) -> str:
-    """The exported file in the controller's own form: Mach and Haas controls take comments only in
-    parentheses, and Haas / Fanuc files start and end with % and carry a program number."""
-    if dialect not in ("mach3", "haas"):
-        return program
-    lines = []
-    for line in program.splitlines():
-        code, mark, comment = line.partition(";")
-        if mark:
-            text = comment.strip().replace("(", "[").replace(")", "]").replace("·", "-")
-            text = text.encode("ascii", "replace").decode("ascii")
-            line = f"{code.rstrip()} ({text})".strip() if text else code.rstrip()
-        lines.append(line)
-    if dialect == "haas":
-        lines = ["%", "O00001", *lines, "%"]
-    return "\n".join(lines) + "\n"
-
-
-__all__ = ["BOARDS", "DIALECTS", "POSTS", "Preset", "Upgrade", "VALUE_LABELS", "apply_dialect", "apply_preset", "brands", "find",
+__all__ = ["BOARDS", "DIALECTS", "FORMATS", "POSTS", "Preset", "Upgrade", "VALUE_LABELS", "apply_preset", "brands", "find",
            "holding_for", "models", "preset_of", "presets", "problems", "search", "values_for", "versions"]

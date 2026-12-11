@@ -38,7 +38,8 @@ from basicam.ui_tips import gate
 from basicam.window_fit import scrollable
 from basicam.rotary_devices import DEVICE_KINDS, MOUNTS, RotaryDevice
 from basicam.tool_changer import CHANGER_LABELS
-from basicam.machine_presets import DIALECTS, POSTS, preset_of
+from basicam.gcode_formats import DIALECTS, FORMATS, POSTS, post_for
+from basicam.machine_presets import preset_of
 from basicam.machine_types import (
     CONTROLLERS,
     LAYOUT_LABELS,
@@ -211,15 +212,21 @@ class MachinesTab(QWidget):
         self.tool_change.addItems(["Manual", "Manual with tool length probe", "Automatic"])
         form.addRow("Tool change", self.tool_change)
         self.dialect = QComboBox()
-        for key, label in DIALECTS.items():
-            self.dialect.addItem(label, key)
-        self.dialect.setToolTip("How exported files are written: Mach and Haas controls need comments in parentheses, Haas also % lines.")
+        self.dialect.setToolTip("How exported files are written for this machine's control: start and end, comments, tool changes, "
+                                "dwell. Programs BasiCAM sends to the machine itself do not change.")
+        self.dialect.activated.connect(self._format_chosen)
         form.addRow("G-code format", self.dialect)
+        self.format_note = QLabel()
+        self.format_note.setWordWrap(True)
+        self.format_note.setTextFormat(Qt.TextFormat.PlainText)
+        form.addRow("", self.format_note)
+        self._fill_formats("grbl")
         self.gcode_header, self.gcode_footer = QTextEdit(), QTextEdit()
         for box, label in ((self.gcode_header, "G-code header"), (self.gcode_footer, "G-code footer")):
             box.setAcceptRichText(False)
             box.setFixedHeight(70)
             form.addRow(label, box)
+        self.gcode_header.setToolTip("{units} and {offset} stand for the program's units and work offset.")
         self.notes = QTextEdit()
         self.notes.setFixedHeight(60)
         form.addRow("Notes", self.notes)
@@ -465,7 +472,7 @@ class MachinesTab(QWidget):
         self.probe.setChecked(m.probe_present)
         self.tool_change.setCurrentText(m.tool_change_mode)
         post = {**POSTS["grbl"], **(getattr(m, "post", {}) or {})}
-        self.dialect.setCurrentIndex(max(0, self.dialect.findData(post["dialect"])))
+        self._fill_formats(post["dialect"])
         self.gcode_header.setPlainText("\n".join(post["header"]))
         self.gcode_footer.setPlainText("\n".join(post["footer"]))
         gate(self.upgrades_button, preset_of(m)[0] is not None, "Only for a machine added from a preset.")
@@ -475,6 +482,42 @@ class MachinesTab(QWidget):
             self._add_keep_out_row(zone)
         self.holding_editor.load(getattr(m, "tool_holding", {}) or {})
         self.table_editor.load(getattr(m, "table", {}) or {})
+
+    def _fill_formats(self, key: str) -> None:
+        """Every format there is now; one that is gone stays named, so it is never replaced by another."""
+        self.dialect.clear()
+        for name, label in sorted(DIALECTS.items(), key=lambda item: item[1].casefold()):
+            self.dialect.addItem(label, name)
+        if key not in DIALECTS:
+            self.dialect.addItem(f"{key} (not installed)", key)
+        self.dialect.setCurrentIndex(self.dialect.findData(key))
+        self.dialect.setProperty("chosen", key)
+        self._show_format()
+
+    def _show_format(self) -> None:
+        style = FORMATS.get(self.dialect.currentData())
+        self.format_note.setText("Programs cannot be exported until its machine library is added." if style is None else
+                                 "\n".join(t for t in (style.note, f"Source: {style.source}") if t))
+
+    def _format_chosen(self, *_args) -> None:
+        """Another format brings its own start and end; lines the owner has changed are replaced only after asking."""
+        old, key = self.dialect.property("chosen"), self.dialect.currentData()
+        self._show_format()
+        if key == old or key not in FORMATS:
+            return
+        lathe = str(self.layout_combo.currentData() or "").startswith("lathe")
+        texts = (self.gcode_header.toPlainText().split("\n"), self.gcode_footer.toPlainText().split("\n"))
+        own = [post_for(old, turning) for turning in (False, True)] if old in FORMATS else []
+        if not any((p["header"] or [""], p["footer"]) == texts for p in own):
+            answer = QMessageBox.question(self, "G-code format", "Replace the machine's G-code header and footer with those of "
+                                          f"{DIALECTS[key]}? The present ones were changed or come from an earlier version.")
+            if answer != QMessageBox.StandardButton.Yes:
+                self.dialect.setProperty("chosen", key)
+                return
+        post = post_for(key, lathe)
+        self.gcode_header.setPlainText("\n".join(post["header"]))
+        self.gcode_footer.setPlainText("\n".join(post["footer"]))
+        self.dialect.setProperty("chosen", key)
 
     def current_machine(self) -> MachineProfile | None:
         index = self.list_widget.currentRow()
@@ -614,7 +657,10 @@ class MachinesTab(QWidget):
         from basicam.machine_presets_ui import MachinePresetDialog
 
         dialog = MachinePresetDialog(self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            if dialog.library_added and self.current_machine() is not None:
+                self._fill_formats(self.dialect.currentData() or "grbl")  # the new formats
             return
         m = dialog.apply_to(MachineProfile())
         self.machines.append(m)
@@ -631,6 +677,8 @@ class MachinesTab(QWidget):
 
         dialog = MachinePresetDialog(self, machine=m)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            if dialog.library_added:
+                self._fill_formats(self.dialect.currentData() or "grbl")
             return
         dialog.apply_to(m)
         self.store.save(m)

@@ -25,7 +25,7 @@ available from its project.
 | Pillow | MIT-CMU | https://python-pillow.org |
 | pooch, scooby, qtpy, platformdirs, pyparsing, fonttools | BSD-3-Clause / MIT | see each project |
 | PyO3, rust-numpy (Rust expansion) | MIT / Apache-2.0; BSD-2-Clause | https://pyo3.rs |
-| rayon, crossbeam, memmap2, rustybuzz (Rust expansion) | MIT / Apache-2.0 | https://crates.io |
+| rayon, crossbeam, memmap2, rustybuzz, gcode (Rust expansion) | MIT / Apache-2.0 | https://crates.io |
 | serialport-rs (Rust expansion) | MPL-2.0 | https://github.com/serialport/serialport-rs |
 
 The Qt and Open CASCADE libraries are shipped as separate libraries in the build folder, so they can be

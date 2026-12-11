@@ -1,5 +1,5 @@
 ﻿; Windows installer of BasiCAM CNC (Inno Setup 6.3 or newer). Built by packaging/build_packages.py:
-;   ISCC /DAppVersion=1.8.0 /DProgramDir=<dist\BasiCAM CNC> /DAcceleratorDir=<folder with basicam_rs.pyd> BasiCAM-CNC.iss
+;   ISCC /DAppVersion=1.8.1 /DProgramDir=<dist\BasiCAM CNC> /DAcceleratorDir=<folder with basicam_rs.pyd> BasiCAM-CNC.iss
 ;
 ; The language list comes first and shows each language by its own name; every later page is in the chosen language.
 ; Nothing is unpacked and no folder is created before Install is pressed on the summary page.

@@ -140,14 +140,21 @@ def drill_on_axis(z_start: float, depth: float, peck: float, feed: float, rpm: i
 # ---------------------------------------------------------------- lathe post
 def compile_lathe(segments, *, diameter_mode: bool = True, z_zero: float = 0.0, css_m_min: float = 0.0, max_rpm: float = 3000.0,
                   feed_per_rev: float = 0.0, controller_threading: bool = False, manual_speed: bool = False,
-                  threads: list[dict] | None = None, controller: str = "grblHAL") -> str:
+                  threads: list[dict] | None = None, controller: str = "grblHAL", header=(), footer=("M5", "M30"), name: str = "",
+                  tool_lines=None) -> str:
     """G-code for a lathe: G18, diameter (G7) or radius (G8) mode, G96 constant surface speed
     with a max RPM, G95 feed per revolution where given (otherwise G94 mm/min), X doubled in
     diameter mode, Z measured from ``z_zero`` (the part's front face). A manual-speed spindle
-    pauses with a prompt instead of an S word."""
-    lines = [f"; Lathe post ({controller})", "G21", "G90", "G18", "G7" if diameter_mode else "G8"]
+    pauses with a prompt instead of an S word. ``header`` / ``footer``: the machine's, without the codes written here;
+    ``tool_lines(tool, first)``: the call of a tool, for controls that want one."""
+    lines = [f"; Post-processor: {name or controller} (lathe)", "G21", "G90", "G18", "G7" if diameter_mode else "G8", *header]
     rpm_now = None
+    tool_now = None
     for seg in segments:
+        tool = str((seg.metadata or {}).get("tool", "") or "")
+        if tool_lines is not None and tool and tool != tool_now:
+            lines += tool_lines(tool, tool_now is None)
+            tool_now, rpm_now = tool, None  # the spindle starts again after a change
         rpm = int(seg.rpm or 0)
         if rpm and rpm != rpm_now:
             if manual_speed:
@@ -173,7 +180,7 @@ def compile_lathe(segments, *, diameter_mode: bool = True, z_zero: float = 0.0, 
             f"G76 P{thread['pitch']:.4f} Z{thread['z_end'] - z_zero:.4f} I{-thread.get('peak_offset', 0.5):.4f} "
             f"J{thread.get('first_cut', 0.1):.4f} K{thread['depth']:.4f}"
         )
-    lines += ["M5", "M30"]
+    lines += list(footer)
     return "\n".join(lines) + "\n"
 
 

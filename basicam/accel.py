@@ -14,7 +14,7 @@ API_VERSION = 1  # the same number as in rust/basicam_rs/src/lib.rs
 DISABLE_VARIABLE = "BASICAM_DISABLE_RUST"
 FOLDER = "accelerator"
 PARTS = {"SERIAL": "SerialEngine", "FONTS": "scan_fonts", "MOTION": "screen_program", "GEOM2D": "nest_position",
-         "MESH": "load_stl"}
+         "MESH": "load_stl", "GCODE": "gcode_syntax_faults"}
 
 
 def _load():
@@ -37,7 +37,7 @@ def _load():
 
 
 rs, REASON = _load()
-HAS_RUST_SERIAL, HAS_RUST_FONTS, HAS_RUST_MOTION, HAS_RUST_GEOM2D, HAS_RUST_MESH = (
+HAS_RUST_SERIAL, HAS_RUST_FONTS, HAS_RUST_MOTION, HAS_RUST_GEOM2D, HAS_RUST_MESH, HAS_RUST_GCODE = (
     hasattr(rs, name) for name in PARTS.values())
 
 

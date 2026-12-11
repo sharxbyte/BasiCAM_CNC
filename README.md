@@ -9,7 +9,7 @@ Desktop CAD/CAM with GRBL, grblHAL, and FluidNC machine control for Windows and 
 
 ## Development & Hardware Verification Status
 
-* **Current Version:** 1.8.0 (Roadmaps v1–v12 complete)
+* **Current Version:** 1.8.1 (Roadmaps v1–v13 complete)
 * **Hardware Status:** **Actively testing on a Genmitsu PROVER 3018 v1.2 (3-axis GRBL 1.1).** Core 2.5-axis routing/milling and serial control workflows are under active physical verification, while multi-axis, lathe, laser/EDM, and non-GRBL features remain unverified on hardware. Follow `docs/hardware_test.md` for your first live session and verify all generated G-code independently before cutting.
 
 ### Feature Maturity Matrix
@@ -71,7 +71,7 @@ Select your workflow level in the first-run setup wizard (**Help > Run first-tim
 * **Tool Inventory (`Ctrl+T`):** Catalog-accurate tool dimensions paired with holder/collet envelopes (`ER8`–`ER40`, split router collets, drill chucks, custom). Enforces shank compatibility and stick-out reach limits.
 
 ### Machine Presets, Simulation & Setup Sheets
-* **Machine & Controller Library:** Organized by **Brand → Model → Version → Upgrade Packages** with pre-filled work envelopes, G-code headers, tool holders, and auxiliaries for common production machines, plus generic templates for common DIY controller boards.
+* **Machine & Controller Library:** Organized by **Brand → Model → Version → Upgrade Packages** with pre-filled work envelopes, G-code headers, tool holders, and auxiliaries for common production machines, plus generic templates for common DIY controller boards. More machines and G-code formats can be added from a library file (`docs/machine_library.md`).
 * **Virtual Machine & Motion Guard:** Preview toolpaths in Ghost Mode with a 3D virtual machine showing the bed, T-slot table, clamps, fixtures, rotary axes, and spindle assembly. Every jog, keyboard move, console line, and G-code block is validated against travel limits, rotary limits, and keep-out zones.
 * **Setup Sheets & Projects:** Generate step-by-step run sequences with optional tool-change grouping (**Fewer tool changes**), work offsets, and printable HTML/PDF setup sheets (**CAM dock > Setup Sheet**). Projects save as `.bcam` bundles with undo/redo, autosave, and crash recovery.
 
@@ -84,7 +84,7 @@ Select your workflow level in the first-run setup wizard (**Help > Run first-tim
 ## Supported Controllers
 
 * **Live USB Serial Streaming:** GRBL 1.1 (3-axis), grblHAL, and FluidNC (up to 6 axes, including grblHAL lathe mode).
-* **Offline G-Code Export:** Post-processing for LinuxCNC and industrial mill, router, laser, waterjet, and wire EDM controllers.
+* **Offline G-Code Export:** Post-processing for LinuxCNC and industrial mill, router, laser, waterjet, and wire EDM controllers. Each machine uses its own control's format (Haas, Fanuc, Siemens, Mitsubishi, Fadal, Hurco, Centroid, Mach3 and others), and the file is checked against it before it is saved.
 
 ---
 ## Optional Rust Accelerator (`basicam_rs`)

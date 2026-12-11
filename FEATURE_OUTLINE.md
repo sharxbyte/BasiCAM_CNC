@@ -5,7 +5,8 @@ Current state of the program after roadmap v1 (13 blocks), roadmap v2 (23 blocks
 jobs, machine auxiliaries), roadmap v6 (tabbed machine panel, preflight tab, DRO, accessibility) and roadmap
 v7 (the owner's 1.3.0 review: setup on connect, billet and positioning, SOLIDWORKS-like sketching, tool shapes,
 connection, axis and light-mode colors), roadmaps v8 to v11, and roadmap
-v12 (1.8.0: experience modes, text tool, Rust expansion, language packs, installers), and the safety boundaries it keeps.
+v12 (1.8.0: experience modes, text tool, Rust expansion, language packs, installers) and v13 (1.8.1:
+G-code formats as data, machine libraries, check before export), and the safety boundaries it keeps.
 
 ## Safety boundaries (never weakened)
 
